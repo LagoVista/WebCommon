@@ -3,6 +3,7 @@ using LagoVista.Core.Validation;
 using LagoVista.IoT.Logging.Loggers;
 using LagoVista.IoT.Logging.Models;
 using LagoVista.IoT.Web.Common.Attributes;
+using LagoVista.Web.Common.Security;
 using Microsoft.AspNetCore.Mvc;
 using System;
 using System.Threading;
@@ -71,6 +72,41 @@ namespace LagoVista.IoT.Web.Common.Controllers
         /// Accepts one signed service-to-service diagnostic error and writes it to the
         /// same bounded local diagnostic store used by server-side application errors.
         /// </summary>
+        // The shared signed-request filter binds organizationId to the authenticated enrollment.
+        // This is a write-only surface; the global diagnostic read actions remain legacy-only.
+        [AllowEnrolledMachine]
+        [HttpPost("/api/service/diagnostics/{organizationId}/errors")]
+        public Task<ActionResult<InvokeResult<LogRecord>>> WriteEnrolledErrorAsync(
+            [FromRoute] string organizationId, [FromBody] LogRecord error, CancellationToken ct = default)
+        {
+            var verifiedOrg = User?.FindFirst(SignedMachineAuthentication.OrganizationClaim)?.Value;
+            var machine = User?.FindFirst(SignedMachineAuthentication.MachineClaim)?.Value;
+
+            if (String.IsNullOrWhiteSpace(verifiedOrg) || verifiedOrg != organizationId || String.IsNullOrWhiteSpace(machine))
+                return Task.FromResult<ActionResult<InvokeResult<LogRecord>>>(Forbid());
+
+            if (error == null || String.IsNullOrWhiteSpace(error.ActivityId) || String.IsNullOrWhiteSpace(error.Message) ||
+                error.ActivityId.Length > 128 || error.Message.Length > 2048 || (error.ErrorCode?.Length ?? 0) > 256)
+                return Task.FromResult<ActionResult<InvokeResult<LogRecord>>>(BadRequest(InvokeResult<LogRecord>.FromError("Bounded engineering failure and activity correlation are required.", "diagnostic_invalid_record")));
+
+            // Construct a fresh server-owned record. A machine cannot select a global record ID,
+            // impersonate an application, or submit arbitrary parameters, stack traces or metadata.
+            var record = new LogRecord
+            {
+                Application = "APTIX Forge",
+                Area = "Execution",
+                LogLevel = "Error",
+                ActivityId = error.ActivityId,
+                ErrorCode = error.ErrorCode,
+                Message = error.Message,
+                HostId = machine
+            };
+            record.Parameters["organizationId"] = verifiedOrg;
+            record.Parameters["machineId"] = machine;
+
+            return WriteErrorAsync(record, ct);
+        }
+
         [HttpPost]
         public async Task<ActionResult<InvokeResult<LogRecord>>> WriteErrorAsync(
             [FromBody] LogRecord error,
