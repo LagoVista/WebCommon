@@ -7,7 +7,7 @@
     <PackageVersion Include="KubernetesClient" Version="19.0.2" />
     <PackageVersion Include="LagoVista.AspNetCore.Identity" Version="7.0.54" />
     <PackageVersion Include="LagoVista.CloudStorage" Version="7.0.150" />
-    <PackageVersion Include="LagoVista.Notifications.Models" Version="7.0.16" />
+    <PackageVersion Include="LagoVista.Notifications.Models" Version="7.0.15" />
     <PackageVersion Include="LagoVista.IoT.Logging" Version="7.0.17" />
     <PackageVersion Include="LagoVista.Core.Configuration" Version="7.0.77" />
     <PackageVersion Include="LagoVista.Core.Rcg.Client" Version="7.0.77" />
