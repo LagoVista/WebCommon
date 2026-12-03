@@ -7,7 +7,6 @@ using LagoVista.IoT.Web.Common.Configuration;
 using LagoVista.IoT.Web.Common.Interfaces;
 using LagoVista.IoT.Web.Common.Interfaces.Services;
 using LagoVista.IoT.Web.Common.Managers;
-using LagoVista.IoT.Web.Common.Notifications;
 using LagoVista.IoT.Web.Common.Services;
 using LagoVista.IoT.Web.Common.Utils;
 using LagoVista.Relational.Storage;
@@ -77,7 +76,6 @@ namespace LagoVista.IoT.Web.Common
             services.AddSingleton<IMcpCapabilityService, McpCapabilityService>();
 
             services.AddSingleton<IAppConfig, AppConfig>();
-            services.AddBrowserNotificationRegistration(configuration);
 
         }
     }
