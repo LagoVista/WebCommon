@@ -99,14 +99,10 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         private bool IsDeviceAuthUser()
         {
-            Console.WriteLine("------------------------");
-
-            foreach (var claim in User.Claims)
-                Console.WriteLine($"{claim.Type} = {claim.Value}");
-
-            Console.WriteLine("------------------------");
-
-            return User.Claims.SingleOrDefault(clm => clm.Type == ClaimsFactory.Logintype)?.Value == nameof(DeviceOwnerUser);
+            var claims = User.FindAll(ClaimsFactory.Logintype).ToArray();
+            return User.Identity is ClaimsIdentity identity && identity.IsAuthenticated &&
+                claims.Length == 1 && identity.Claims.Contains(claims[0]) &&
+                claims[0].Value == nameof(DeviceOwnerUser);
         }
 
         protected EntityHeader CurrentDeviceConfig
