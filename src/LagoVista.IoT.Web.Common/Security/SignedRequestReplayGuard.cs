@@ -56,9 +56,11 @@ namespace LagoVista.Web.Common.Security
                 return SignedRequestValidationResult.FromError("signed_request_claim_rejected", "Signed request could not be claimed.");
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception)
+            catch (Exception exception)
             {
-                _logger.AddError("SignedRequest.Replay", "Distributed request claim failed; request denied.");
+                var requestId = Guid.TryParse(verified.RequestId, out var id) ? id.ToString("N") : "(non-guid)";
+                _logger.AddError("SignedRequest.Replay",
+                    $"Distributed request claim failed; request denied. SignedRequestId={requestId}; ExceptionType={exception.GetType().FullName}; InnerExceptionType={exception.InnerException?.GetType().FullName}; StackTrace={exception.StackTrace}");
                 return SignedRequestValidationResult.FromError("signed_request_claim_unavailable", "Signed request could not be claimed.");
             }
         }

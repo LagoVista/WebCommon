@@ -36,7 +36,7 @@ namespace LagoVista.Web.Common.Security
                 var machine = await http.AuthenticateAsync(SignedMachineAuthentication.Scheme);
                 if (!machine.Succeeded)
                 {
-                    context.Result = new UnauthorizedResult();
+                    context.Result = new StatusCodeResult(SignedMachineAuthenticationHandler.FailureStatusCode(machine));
                     return;
                 }
 

@@ -174,15 +174,63 @@ namespace LagoVista.IoT.Web.Common.Tests
             legacy.VerifyNoOtherCalls();
         }
 
+        [TestMethod]
+        public async Task CacheExceptionReturns503ButDuplicateClaimRemains401()
+        {
+            using var fixture = new Fixture();
+            fixture.CacheUnavailable = true;
+            using var unavailableScope = fixture.Services.CreateScope();
+            var unavailable = fixture.Request(unavailableScope.ServiceProvider, fixture.Headers(), true);
+            var handler = await unavailableScope.ServiceProvider.GetRequiredService<IAuthenticationHandlerProvider>()
+                .GetHandlerAsync(unavailable, SignedMachineAuthentication.Scheme);
+            Assert.IsTrue(await ((IAuthenticationRequestHandler)handler).HandleRequestAsync());
+            Assert.AreEqual(503, unavailable.Response.StatusCode);
+            Assert.IsFalse((await unavailable.AuthenticateAsync(SignedMachineAuthentication.Scheme)).Succeeded);
+
+            fixture.CacheUnavailable = false;
+            var headers = fixture.Headers();
+            using var firstScope = fixture.Services.CreateScope();
+            var first = fixture.Request(firstScope.ServiceProvider, headers, true);
+            Assert.IsTrue((await first.AuthenticateAsync(SignedMachineAuthentication.Scheme)).Succeeded);
+            using var duplicateScope = fixture.Services.CreateScope();
+            var duplicate = fixture.Request(duplicateScope.ServiceProvider, headers, true);
+            handler = await duplicateScope.ServiceProvider.GetRequiredService<IAuthenticationHandlerProvider>()
+                .GetHandlerAsync(duplicate, SignedMachineAuthentication.Scheme);
+            Assert.IsTrue(await ((IAuthenticationRequestHandler)handler).HandleRequestAsync());
+            Assert.AreEqual(401, duplicate.Response.StatusCode);
+        }
+
+        [TestMethod]
+        public async Task AuthoritativeKeyTimeoutReturns503AndUnexpectedFaultPropagates()
+        {
+            using var fixture = new Fixture();
+            fixture.Provider.Failure = new TimeoutException("dependency timeout");
+            using var timeoutScope = fixture.Services.CreateScope();
+            var timeout = fixture.Request(timeoutScope.ServiceProvider, fixture.Headers(), true);
+            var handler = await timeoutScope.ServiceProvider.GetRequiredService<IAuthenticationHandlerProvider>()
+                .GetHandlerAsync(timeout, SignedMachineAuthentication.Scheme);
+            Assert.IsTrue(await ((IAuthenticationRequestHandler)handler).HandleRequestAsync());
+            Assert.AreEqual(503, timeout.Response.StatusCode);
+            Assert.AreEqual(0, fixture.Claims);
+
+            fixture.Provider.Failure = new InvalidOperationException("unexpected dependency fault");
+            using var faultScope = fixture.Services.CreateScope();
+            var fault = fixture.Request(faultScope.ServiceProvider, fixture.Headers(), true);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => fault.AuthenticateAsync(SignedMachineAuthentication.Scheme));
+            Assert.AreEqual(0, fixture.Claims);
+        }
+
         private sealed class ProviderStub : ISignedMachineKeyProvider
         {
             public bool Enabled = true;
+            public Exception Failure;
             public int Reads;
             public SignedRequestValidationKey Key;
             public bool HandlesCaller(string caller) => caller.StartsWith("machine:", StringComparison.OrdinalIgnoreCase);
             public Task<SignedMachineKey> ResolveAsync(string caller, string key, string algorithm, CancellationToken ct)
             {
                 Reads++;
+                if (Failure != null) throw Failure;
                 return Task.FromResult(Enabled && key == Key.KeyId ? new SignedMachineKey(Key.AppKey, "org-a", "server-a", 3, Key) : null);
             }
         }
@@ -193,6 +241,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             public ProviderStub Provider { get; }
             public ServiceProvider Services { get; }
             public int Claims;
+            public bool CacheUnavailable;
             public Mock<ISignedRequestPublicKeyRefreshService> Refresh = new(MockBehavior.Strict);
 
             public Fixture()
@@ -228,7 +277,11 @@ namespace LagoVista.IoT.Web.Common.Tests
                 services.AddSingleton(controls.Object);
                 var cache = new Mock<ICacheProvider>();
                 cache.Setup(x => x.AttemptAcquireLockAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<TimeSpan>()))
-                    .ReturnsAsync(() => ++Claims == 1);
+                    .ReturnsAsync(() =>
+                    {
+                        if (CacheUnavailable) throw new InvalidOperationException("cache unavailable");
+                        return ++Claims == 1;
+                    });
                 services.AddSingleton(cache.Object);
                 services.AddSignedMachineAuthentication();
                 Services = services.BuildServiceProvider();

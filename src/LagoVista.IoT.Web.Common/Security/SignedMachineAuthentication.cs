@@ -100,9 +100,21 @@ namespace LagoVista.Web.Common.Security
             // The endpoint's explicit scheme will reuse it rather than claim replay twice.
             var authentication = await AuthenticateAsync();
             if (authentication.Succeeded) return false;
-            Response.StatusCode = StatusCodes.Status401Unauthorized;
+            Response.StatusCode = FailureStatusCode(authentication);
             return true;
         }
+
+        internal static int FailureStatusCode(AuthenticateResult result) =>
+            result.Failure is MachineDependencyUnavailableException ? StatusCodes.Status503ServiceUnavailable :
+            StatusCodes.Status401Unauthorized;
+
+        private sealed class MachineDependencyUnavailableException : Exception
+        {
+            public MachineDependencyUnavailableException() : base("Signed machine authentication dependency unavailable.") { }
+        }
+
+        private string DiagnosticRequestId =>
+            Guid.TryParse(Request.Headers[SignedRequestHeaders.RequestId].ToString(), out var id) ? id.ToString("N") : "(non-guid)";
 
         protected override async Task<AuthenticateResult> HandleAuthenticateAsync()
         {
@@ -117,10 +129,21 @@ namespace LagoVista.Web.Common.Security
                 var verified = await _validator.ValidateServiceHttpV1Async(Request, resolver, Context.RequestAborted);
                 var machine = resolver.Resolved;
                 if (!verified.Successful || machine == null || verified.MatchedKeyId != machine.ValidationKey.KeyId)
+                {
+                    Logger.LogWarning("Signed machine verification denied. ErrorCode {ErrorCode}, SignedRequestId {SignedRequestId}, TraceId {TraceId}",
+                        verified.ErrorCode, DiagnosticRequestId, Context.TraceIdentifier);
                     return AuthenticateResult.Fail("Signed machine authentication failed.");
+                }
 
                 var claimed = await _replay.ClaimVerifiedRequestAsync(machine.CallerId, verified, Context.RequestAborted);
-                if (!claimed.Successful) return AuthenticateResult.Fail("Signed machine request rejected.");
+                if (!claimed.Successful)
+                {
+                    Logger.LogWarning("Signed machine replay claim denied. ErrorCode {ErrorCode}, SignedRequestId {SignedRequestId}, TraceId {TraceId}",
+                        claimed.ErrorCode, DiagnosticRequestId, Context.TraceIdentifier);
+                    if (claimed.ErrorCode == "signed_request_claim_unavailable")
+                        return AuthenticateResult.Fail(new MachineDependencyUnavailableException());
+                    return AuthenticateResult.Fail("Signed machine request rejected.");
+                }
 
                 var claims = new[]
                 {
@@ -133,10 +156,15 @@ namespace LagoVista.Web.Common.Security
                 return AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name));
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception)
+            catch (Exception exception)
             {
-                Logger.LogWarning("Authoritative machine authentication failed; request denied.");
-                return AuthenticateResult.Fail("Signed machine authentication failed.");
+                // Retain diagnostic context without logging exception messages or signing material.
+                Logger.LogError("Authoritative machine authentication failed. SignedRequestId {SignedRequestId}, TraceId {TraceId}, ExceptionType {ExceptionType}, InnerExceptionType {InnerExceptionType}, StackTrace {StackTrace}",
+                    DiagnosticRequestId, Context.TraceIdentifier, exception.GetType().FullName,
+                    exception.InnerException?.GetType().FullName, exception.StackTrace);
+                if (exception is TimeoutException)
+                    return AuthenticateResult.Fail(new MachineDependencyUnavailableException());
+                throw;
             }
         }
 
