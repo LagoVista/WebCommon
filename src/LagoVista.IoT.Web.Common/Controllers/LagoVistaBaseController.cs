@@ -244,7 +244,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             get
             {
-                return User.Claims.Where(clm => clm.Type == ClaimsFactory.IsFinancceAdmin).Any();
+                return ClaimsFactory.HasPrivilegeClaim(User, ClaimsFactory.IsFinancceAdmin);
             }
         }
 
@@ -252,7 +252,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             get
             {
-                return User.Claims.Where(clm => clm.Type == ClaimsFactory.IsSystemAdmin).Any();
+                return ClaimsFactory.HasPrivilegeClaim(User, ClaimsFactory.IsSystemAdmin);
             }
         }
 
@@ -260,7 +260,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             get
             {
-                return User.Claims.Where(clm => clm.Type == ClaimsFactory.IsOrgAdmin).Any();
+                return ClaimsFactory.HasPrivilegeClaim(User, ClaimsFactory.IsOrgAdmin);
             }
         }
 

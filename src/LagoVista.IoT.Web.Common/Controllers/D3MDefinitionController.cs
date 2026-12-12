@@ -301,7 +301,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 return D3MOperatorScope.Deny("D3M authoring is only available in DEV.");
 
             if (User?.Identity?.IsAuthenticated != true ||
-                !User.HasClaim(ClaimsFactory.IsSystemAdmin, Boolean.TrueString))
+                !ClaimsFactory.HasPrivilegeClaim(User, ClaimsFactory.IsSystemAdmin))
                 return D3MOperatorScope.Deny("An authenticated SystemAdmin is required.");
 
             var user = await GetCurrentUserAsync();
