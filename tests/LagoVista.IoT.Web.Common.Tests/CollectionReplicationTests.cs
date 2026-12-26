@@ -16,6 +16,35 @@ namespace LagoVista.IoT.Web.Common.Tests
     public class CollectionReplicationTests
     {
         [TestMethod]
+        public async Task ManualSyncRequiresCoordinatorAndConfirmation()
+        {
+            var env = new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var controller = new CollectionReplicationController(null,env.Object,null,null,Settings(),null,null);
+            Assert.IsFalse((await controller.SyncAsync(new SyncConfirmation { ExpectedVersion="a", PreviewToken="b" })).Successful);
+            Assert.IsFalse((await controller.SyncAsync(null)).Successful);
+        }
+
+        [TestMethod]
+        public void SnapshotConfirmationTracksScopeAndVersion()
+        {
+            var m = new CollectionReplicationManifest { ETag="one", RecordIds=new[]{"a"} };
+            var a = new BsonDocument("_id","a");
+            var b = new BsonDocument("_id","b");
+            var empty = Array.Empty<BsonDocument>();
+            string Token() => CollectionReplicationController.SnapshotToken(m,new[]{a,b},empty);
+            var first = Token();
+            b["value"]=1;
+            Assert.AreEqual(first,Token());
+            a["value"]=2;
+            Assert.AreNotEqual(first,Token());
+            var second=Token();
+            m.ETag="two";
+            Assert.AreNotEqual(second,Token());
+            Assert.AreNotEqual(Token(),CollectionReplicationController.SnapshotToken(m,new[]{a,b},new[]{a}));
+        }
+
+        [TestMethod]
         public async Task PullRequiresConfiguredCoordinatorAndExportRequiresSignature()
         {
             var env = new Mock<IWebHostEnvironment>();

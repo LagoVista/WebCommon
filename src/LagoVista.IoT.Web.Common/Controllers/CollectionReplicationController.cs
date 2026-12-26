@@ -69,8 +69,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public int? SourceInventoryCount { get; set; }
     }
 
+    public sealed class SyncConfirmation
+    {
+        public string PreviewToken { get; set; }
+        public string ExpectedVersion { get; set; }
+    }
+
     public sealed class ReplicationPreview
     {
+        public string PreviewToken { get; set; }
         public string Destination { get; set; } = "Supplied DEV snapshot";
         public ApplicationDataReplicationResult Comparison { get; set; }
         public string[] PotentialConflicts { get; set; }
@@ -251,6 +258,20 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public async Task<InvokeResult<ReplicationPreview>> PullAsync([FromRoute] string collection,
             CancellationToken ct = default)
         {
+            return await PullCoreAsync(collection, null, ct);
+        }
+
+        [HttpPost("sync/RegistryModelRecord")]
+        public async Task<InvokeResult<ReplicationPreview>> SyncAsync([FromBody] SyncConfirmation confirmation, CancellationToken ct = default)
+        {
+            if (!Coordinator || String.IsNullOrWhiteSpace(confirmation?.ExpectedVersion) ||
+                String.IsNullOrWhiteSpace(confirmation.PreviewToken))
+                return InvokeResult<ReplicationPreview>.FromError("Coordinator and confirmed preview required.");
+            return await PullCoreAsync("RegistryModelRecord", confirmation, ct);
+        }
+
+        private async Task<InvokeResult<ReplicationPreview>> PullCoreAsync(string collection, SyncConfirmation confirmation, CancellationToken ct)
+        {
             if (signing == null || !Coordinator || !Local || !Valid(Owner) || collection == null || !Approved.ContainsKey(collection) ||
                 !Uri.TryCreate(_config["DefinitionRelease:DevBaseUrl"], UriKind.Absolute, out var root) ||
                 root.Scheme != "https" || root.UserInfo.Length != 0)
@@ -288,11 +309,55 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 if (source.Any(x=>x["Organization"]["Id"] != Owner || !x["_id"].IsString) ||
                     source.Select(x=>x["_id"]).Distinct().Count()!=source.Length)
                     return InvokeResult<ReplicationPreview>.FromError("Invalid source identity.");
-                var local = await MongoApplicationDataReplication.ReadSourceAsync(Database(),Target,manifest.Scope(),ct);
+                var db = Database();
+                var filter = new BsonDocument("Organization.Id", Target);
+                if (manifest.RecordIds.Length > 0)
+                    filter["_id"] = new BsonDocument("$in",new BsonArray(manifest.RecordIds));
+                var local = await db.GetCollection<BsonDocument>(collection).Find(filter).ToListAsync(ct);
                 var preview = await CompareAsync(manifest,source,local,ct,Target,Owner);
                 preview.Destination = "Local ApplicationData (signed DEV pull)";
+                preview.PreviewToken = SnapshotToken(manifest, source, local);
+                if (confirmation == null) return InvokeResult<ReplicationPreview>.Create(preview);
+                if (confirmation.ExpectedVersion != manifest.ETag || confirmation.PreviewToken != preview.PreviewToken ||
+                    preview.PotentialConflicts.Length > 0 || preview.Comparison.Failed.Count > 0)
+                    return InvokeResult<ReplicationPreview>.FromError("Preview changed or contains conflicts. Refresh and review.");
+                var started = DateTime.UtcNow;
+                manifest.LastSyncAttemptDate = started;
+                await _store.UpdateAsync(manifest, ct);
+                var owner = new BsonDocument("Id",Target).Add("Text",manifest.Organization.Text);
+                var applied = await MongoApplicationDataReplication.ApplyScopedSnapshotAsync(
+                    manifest.Scope(),source,Owner,local,owner,db,ct);
+                var journal = db.GetCollection<BsonDocument>("CollectionReplicationRun");
+                await journal.InsertOneAsync(new BsonDocument("Organization",owner)
+                    .Add("CollectionName",collection).Add("StartedUtc",started)
+                    .Add("Created",new BsonArray(applied.Created)).Add("Updated",new BsonArray(applied.Updated))
+                    .Add("Unchanged",applied.Unchanged.Count).Add("DestinationOnly",new BsonArray(applied.DestinationOnly))
+                    .Add("Failed",new BsonArray(applied.Failed.Select(x=>new BsonDocument("Id",x.Key).Add("Reason",x.Value)))),
+                    cancellationToken:ct);
+                if (applied.Failed.Count == 0)
+                {
+                    manifest.LastSyncDate = started;
+                    manifest.LastFullReconciliationDate = started;
+                    await _store.UpdateAsync(manifest,ct);
+                }
+                await journal.DeleteManyAsync(new BsonDocument("Organization.Id",Target).Add("CollectionName",collection)
+                    .Add("StartedUtc",new BsonDocument("$lt",started.AddMonths(-6))),ct);
+                preview.Comparison = applied;
+                preview.PreviewToken = null;
                 return InvokeResult<ReplicationPreview>.Create(preview);
             }
+        }
+
+        [NonAction]
+        public static string SnapshotToken(CollectionReplicationManifest manifest, IEnumerable<BsonDocument> source,
+            IEnumerable<BsonDocument> destination)
+        {
+            var ids = manifest.RecordIds.ToHashSet();
+            var data = new BsonDocument("version",manifest.ETag)
+                .Add("source",new BsonArray(source.Where(x=>ids.Count==0 || ids.Contains(x["_id"].AsString)).OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)))
+                .Add("destination",new BsonArray(destination.OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)));
+            using var hash = System.Security.Cryptography.SHA256.Create();
+            return Convert.ToBase64String(hash.ComputeHash(data.ToBson()));
         }
 
         [NonAction]
