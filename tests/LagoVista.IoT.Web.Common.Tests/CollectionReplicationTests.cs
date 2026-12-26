@@ -1,0 +1,68 @@
+using LagoVista.IoT.Web.Common.Controllers;
+using LagoVista.CloudStorage.Storage;
+using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using MongoDB.Bson;
+using Moq;
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace LagoVista.IoT.Web.Common.Tests
+{
+    [TestClass]
+    public class CollectionReplicationTests
+    {
+        private const string Owner = "C8AD4589F26842E7A1AEFBAEFC979C9B";
+        [TestMethod]
+        public async Task PreviewFlagsConflictsAndDestinationOnlyWithoutChangingWatermark()
+        {
+            var manifest = new CollectionReplicationManifest { Enabled = true, CollectionName = "RegistryModelRecord", LastSyncDate = DateTime.UtcNow };
+            var date = manifest.LastSyncDate;
+            BsonDocument Row(string id, int day) => new BsonDocument {
+                {"_id", id}, {"Organization", new BsonDocument("Id", Owner)}, {"LastUpdatedDate", $"2026-12-{day:00}T00:00:00Z"} };
+            var preview = await CollectionReplicationController.CompareAsync(manifest,
+                new[] { Row("model", 1), Row("new", 1), Row("same", 1), Row("changed", 3) },
+                new[] { Row("model", 2), Row("extra", 1), Row("same", 1), Row("changed", 1) }, default);
+            Assert.IsTrue(preview.Comparison.IsPreview);
+            CollectionAssert.AreEqual(new[] { "model" }, preview.PotentialConflicts);
+            CollectionAssert.AreEqual(new[] { "extra" }, preview.Comparison.DestinationOnly);
+            CollectionAssert.AreEqual(new[] { "new" }, preview.Comparison.Created);
+            CollectionAssert.AreEqual(new[] { "same" }, preview.Comparison.Unchanged);
+            Assert.AreEqual(2, preview.Comparison.Updated.Count);
+            Assert.AreEqual(date, manifest.LastSyncDate);
+        }
+
+        [TestMethod]
+        public async Task ManifestOnlyWritesRespectVersionAndReset()
+        {
+            var store = new Mock<IApplicationDataStore>(MockBehavior.Strict);
+            var env = new Mock<IWebHostEnvironment>();
+            env.SetupGet(x => x.EnvironmentName).Returns("DEV");
+            var controller = new CollectionReplicationController(store.Object, env.Object, null, null);
+            var item = new CollectionReplicationManifest { CollectionName="InstitutionalGlossaryTerm", ETag="v1", LastSyncDate=DateTime.UtcNow };
+            var date = item.LastSyncDate;
+            store.Setup(x => x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(), It.IsAny<CancellationToken>())).ReturnsAsync(item);
+            store.Setup(x => x.UpdateAsync(item, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            var request = new ReplicationSettingsInput { CollectionName=item.CollectionName, ExpectedVersion="old",
+                Enabled=true, RecordIds=Array.Empty<string>(), ExcludedFields=Array.Empty<string>() };
+            Assert.IsFalse((await controller.SaveAsync(request)).Successful);
+            request.ExpectedVersion="v1";
+            Assert.IsTrue((await controller.SaveAsync(request)).Successful);
+            Assert.AreEqual(date, item.LastSyncDate);
+            request.RecordIds = new[] { "term" };
+            Assert.IsTrue((await controller.SaveAsync(request)).Successful);
+            Assert.IsNull(item.LastSyncDate);
+            item.LastSyncDate = date;
+            request.ResetLastSyncDate=true;
+            Assert.IsTrue((await controller.SaveAsync(request)).Successful);
+            Assert.IsNull(item.LastSyncDate);
+            store.Verify(x => x.UpdateAsync(item, It.IsAny<CancellationToken>()), Times.Exactly(3));
+            Assert.IsFalse((await controller.ReadAsync("Unapproved")).Successful);
+            env.SetupGet(x => x.EnvironmentName).Returns("Production");
+            Assert.IsFalse((await controller.ReadAsync(item.CollectionName)).Successful);
+            Assert.IsFalse((await controller.SaveAsync(request)).Successful);
+        }
+    }
+}
