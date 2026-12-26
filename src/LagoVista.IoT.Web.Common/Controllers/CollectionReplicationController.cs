@@ -100,8 +100,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private readonly ISignedServiceHttpClientSettings signing;
         public CollectionReplicationController(IApplicationDataStore store, IWebHostEnvironment environment,
             IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory, IConfiguration config,
-            Microsoft.AspNetCore.Identity.UserManager<LagoVista.UserAdmin.Models.Users.AppUser> users,
-            LagoVista.IoT.Logging.Loggers.IAdminLogger logger, ISignedServiceHttpClientSettings signing = null)
+            Microsoft.AspNetCore.Identity.UserManager<global::LagoVista.UserAdmin.Models.Users.AppUser> users,
+            global::LagoVista.IoT.Logging.Loggers.IAdminLogger logger, ISignedServiceHttpClientSettings signing = null)
             : base(users, logger)
         {
             this.signing = signing;
