@@ -78,7 +78,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
     [Authorize, SystemAdmin, ApiController]
     [Route("api/sysadmin/collection-replication")]
-    public sealed class CollectionReplicationController : ControllerBase
+    public sealed class CollectionReplicationController : LagoVistaBaseController
     {
         private readonly IConfiguration _config;
         private string Owner => _config["DefinitionRelease:DevOrganizationId"];
@@ -97,9 +97,14 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private readonly IWebHostEnvironment _environment;
         private readonly IApplicationDataStorageSettings _settings;
         private readonly IMongoStorageClientFactory _factory;
+        private readonly ISignedServiceHttpClientSettings signing;
         public CollectionReplicationController(IApplicationDataStore store, IWebHostEnvironment environment,
-            IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory, IConfiguration config)
+            IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory, IConfiguration config,
+            Microsoft.AspNetCore.Identity.UserManager<LagoVista.UserAdmin.Models.Users.AppUser> users,
+            LagoVista.IoT.Logging.Loggers.IAdminLogger logger, ISignedServiceHttpClientSettings signing = null)
+            : base(users, logger)
         {
+            this.signing = signing;
             _config = config;
             _store = store;
             _environment = environment;
@@ -244,9 +249,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
         [McpEndpoint("replication-pull-preview", FamilyId="sys", Description="Coordinator only. Pull the full approved DEV collection and compare the enabled local manifest scope. Returns IDs only. No writes.")]
         [HttpGet("pull-preview/{collection}")]
         public async Task<InvokeResult<ReplicationPreview>> PullAsync([FromRoute] string collection,
-            [FromServices] ISignedServiceHttpClientSettings signing, CancellationToken ct = default)
+            CancellationToken ct = default)
         {
-            if (!Coordinator || !Local || !Valid(Owner) || collection == null || !Approved.ContainsKey(collection) ||
+            if (signing == null || !Coordinator || !Local || !Valid(Owner) || collection == null || !Approved.ContainsKey(collection) ||
                 !Uri.TryCreate(_config["DefinitionRelease:DevBaseUrl"], UriKind.Absolute, out var root) ||
                 root.Scheme != "https" || root.UserInfo.Length != 0)
                 return InvokeResult<ReplicationPreview>.FromError("Configured coordinator, DEV HTTPS endpoint and approved collection required.");

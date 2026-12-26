@@ -21,13 +21,29 @@ namespace LagoVista.IoT.Web.Common.Tests
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
             var config = Settings();
-            var controller = new CollectionReplicationController(null,env.Object,null,null,config);
-            Assert.IsFalse((await controller.PullAsync("RegistryModelRecord",null)).Successful);
+            var controller = new CollectionReplicationController(null,env.Object,null,null,config, null, null);
+            Assert.IsFalse((await controller.PullAsync("RegistryModelRecord")).Successful);
             env.SetupGet(x=>x.EnvironmentName).Returns("Production");
             config["DefinitionRelease:Mode"]="Coordinator";
             config["DefinitionRelease:DevBaseUrl"]="https://dev.example.invalid";
-            Assert.IsFalse((await controller.PullAsync("RegistryModelRecord",null)).Successful);
+            Assert.IsFalse((await controller.PullAsync("RegistryModelRecord")).Successful);
             Assert.IsTrue(Attribute.IsDefined(typeof(CollectionReplicationExportController),typeof(RequireSignedRequestAttribute)));
+        }
+
+        [TestMethod]
+        public void ReplicationToolsMeetApiHostDiscoveryRequirements()
+        {
+            var type = typeof(CollectionReplicationController);
+            Assert.IsTrue(typeof(LagoVistaBaseController).IsAssignableFrom(type));
+            var count = 0;
+            foreach (var method in type.GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly))
+            {
+                if (!Attribute.IsDefined(method, typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute))) continue;
+                count++;
+                foreach (var parameter in method.GetParameters())
+                    Assert.IsFalse(parameter.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), true));
+            }
+            Assert.AreEqual(7, count);
         }
 
         private static IConfiguration Settings()
@@ -71,7 +87,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.AreEqual(target, local["Organization"]["Id"].AsString);
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
-            var controller = new CollectionReplicationController(null, env.Object, null, null, Settings());
+            var controller = new CollectionReplicationController(null, env.Object, null, null, Settings(), null, null);
             var input = new DestinationPreviewInput { CollectionName=manifest.CollectionName,
                 FullSourceJson=new[] { Row("term", Owner).ToJson() }, SourceInventoryCount=2 };
             Assert.IsFalse((await controller.DestinationPreviewAsync(input)).Successful);
@@ -86,7 +102,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             var store = new Mock<IApplicationDataStore>(MockBehavior.Strict);
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x => x.EnvironmentName).Returns("DEV");
-            var controller = new CollectionReplicationController(store.Object, env.Object, null, null, Settings());
+            var controller = new CollectionReplicationController(store.Object, env.Object, null, null, Settings(), null, null);
             var item = new CollectionReplicationManifest { CollectionName="InstitutionalGlossaryTerm", ETag="v1", LastSyncDate=DateTime.UtcNow };
             var date = item.LastSyncDate;
             store.Setup(x => x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(), It.IsAny<CancellationToken>())).ReturnsAsync(item);
