@@ -35,6 +35,30 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
+        public async Task LocalPreviewRemapsOwnerAndRejectsPartialAndForeignInput()
+        {
+            const string target = "11111111111111111111111111111111";
+            BsonDocument Row(string id, string org) => new BsonDocument {
+                { "_id", id }, { "Organization", new BsonDocument("Id", org) }, { "Term", "Department" } };
+            var manifest = new CollectionReplicationManifest { Enabled=true, CollectionName="InstitutionalGlossaryTerm" };
+            var local = Row("term", target);
+            var result = await CollectionReplicationController.CompareAsync(manifest, new[] { Row("term", Owner) },
+                new[] { local, Row("extra", target), Row("outside", "other") }, default, target);
+            CollectionAssert.AreEqual(new[] { "term" }, result.Comparison.Unchanged);
+            CollectionAssert.AreEqual(new[] { "extra" }, result.Comparison.DestinationOnly);
+            Assert.AreEqual(target, local["Organization"]["Id"].AsString);
+            var env = new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var controller = new CollectionReplicationController(null, env.Object, null, null);
+            var input = new DestinationPreviewInput { CollectionName=manifest.CollectionName,
+                FullSourceJson=new[] { Row("term", Owner).ToJson() }, SourceInventoryCount=2 };
+            Assert.IsFalse((await controller.DestinationPreviewAsync(input)).Successful);
+            input.SourceInventoryCount=1;
+            input.FullSourceJson=new[] { Row("term", "foreign").ToJson() };
+            Assert.IsFalse((await controller.DestinationPreviewAsync(input)).Successful);
+        }
+
+        [TestMethod]
         public async Task ManifestOnlyWritesRespectVersionAndReset()
         {
             var store = new Mock<IApplicationDataStore>(MockBehavior.Strict);

@@ -57,9 +57,16 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string[] DestinationJson { get; set; }
     }
 
+    public sealed class DestinationPreviewInput
+    {
+        public string CollectionName { get; set; }
+        public string[] FullSourceJson { get; set; }
+        public int? SourceInventoryCount { get; set; }
+    }
+
     public sealed class ReplicationPreview
     {
-        public string Destination => "Supplied DEV snapshot";
+        public string Destination { get; set; } = "Supplied DEV snapshot";
         public ApplicationDataReplicationResult Comparison { get; set; }
         public string[] PotentialConflicts { get; set; }
     }
@@ -192,15 +199,42 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<ReplicationPreview>.Create(await CompareAsync(manifest, source, destination, ct));
         }
 
+        [McpEndpoint("replication-destination-preview", FamilyId="sys",
+            Description="Read-only full collection comparison. Supply complete DEV replication-source-read JSON strings and the scoped source inventory count. Compares with configured local Software Logistics records, returns only IDs. Never use incremental input.")]
+        [HttpPost("destination-preview")]
+        public async Task<InvokeResult<ReplicationPreview>> DestinationPreviewAsync([FromBody] DestinationPreviewInput input, CancellationToken ct = default)
+        {
+            var target = Dev ? Owner : Environment.GetEnvironmentVariable("APTIX_REPLICATION_DESTINATION_ORG_ID");
+            if (String.IsNullOrWhiteSpace(target) || !Guid.TryParseExact(target, "N", out var parsed) || parsed == Guid.Empty)
+                return InvokeResult<ReplicationPreview>.FromError("A verified destination Software Logistics organization ID must be configured.");
+            if (input?.CollectionName == null || !Approved.ContainsKey(input.CollectionName) ||
+                input.FullSourceJson == null || input.SourceInventoryCount != input.FullSourceJson.Length)
+                return InvokeResult<ReplicationPreview>.FromError("Approved collection and complete DEV export matching the inventory count are required.");
+            BsonDocument[] source;
+            try { source = input.FullSourceJson.Select(line => BsonDocument.Parse(line ?? "")).ToArray(); }
+            catch (Exception ex) when (ex is FormatException || ex is System.IO.EndOfStreamException || ex is ArgumentException)
+            { return InvokeResult<ReplicationPreview>.FromError("Invalid source JSON."); }
+            if (source.Any(row => !row.GetValue("_id", BsonNull.Value).IsString || String.IsNullOrWhiteSpace(row["_id"].AsString) ||
+                !row.GetValue("Organization", BsonNull.Value).IsBsonDocument ||
+                row["Organization"].AsBsonDocument.GetValue("Id", BsonNull.Value) != Owner) ||
+                source.Select(row => row["_id"]).Distinct().Count() != source.Length)
+                return InvokeResult<ReplicationPreview>.FromError("Expected unique IDs and Software Logistics DEV ownership.");
+            var scope = new CollectionReplicationManifest { Enabled = true, CollectionName = input.CollectionName };
+            var local = await MongoApplicationDataReplication.ReadSourceAsync(Database(), target, scope.Scope(), ct);
+            var preview = await CompareAsync(scope, source, local, ct, target);
+            preview.Destination = "Local ApplicationData";
+            return InvokeResult<ReplicationPreview>.Create(preview);
+        }
+
         [NonAction]
         public static async Task<ReplicationPreview> CompareAsync(CollectionReplicationManifest manifest,
-            IReadOnlyList<BsonDocument> source, IReadOnlyList<BsonDocument> destination, CancellationToken ct)
+            IReadOnlyList<BsonDocument> source, IReadOnlyList<BsonDocument> destination, CancellationToken ct, string target = Owner)
         {
-            // Same-organization simulation. Normalize headers to avoid treating extra EntityHeader metadata as a change.
-            var owner = new BsonDocument("Id", Owner);
+            // Compare business data across organizations. Normalize headers to avoid treating extra EntityHeader metadata as a change.
+            var owner = new BsonDocument("Id", target);
             var snapshots = destination.Select(row => (BsonDocument)row.DeepClone()).ToArray();
             foreach (var row in snapshots)
-                if (row["Organization"]["Id"] == Owner) row["Organization"] = owner;
+                if (row["Organization"]["Id"] == target) row["Organization"] = owner;
             var result = await MongoApplicationDataReplication.PreviewSnapshotAsync(manifest.Scope(), source, Owner, snapshots, owner, ct);
             var byId = source.ToDictionary(row => row["_id"].AsString);
             var updates = result.Updated.ToHashSet();
