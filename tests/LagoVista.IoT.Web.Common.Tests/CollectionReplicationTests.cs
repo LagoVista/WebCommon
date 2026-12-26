@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using LagoVista.IoT.Web.Common.Controllers;
 using LagoVista.CloudStorage.Storage;
 using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
@@ -14,6 +15,27 @@ namespace LagoVista.IoT.Web.Common.Tests
     [TestClass]
     public class CollectionReplicationTests
     {
+        [TestMethod]
+        public async Task PullRequiresConfiguredCoordinatorAndExportRequiresSignature()
+        {
+            var env = new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var config = Settings();
+            var controller = new CollectionReplicationController(null,env.Object,null,null,config);
+            Assert.IsFalse((await controller.PullAsync("RegistryModelRecord",null)).Successful);
+            env.SetupGet(x=>x.EnvironmentName).Returns("Production");
+            config["DefinitionRelease:Mode"]="Coordinator";
+            config["DefinitionRelease:DevBaseUrl"]="https://dev.example.invalid";
+            Assert.IsFalse((await controller.PullAsync("RegistryModelRecord",null)).Successful);
+            Assert.IsTrue(Attribute.IsDefined(typeof(CollectionReplicationExportController),typeof(RequireSignedRequestAttribute)));
+        }
+
+        private static IConfiguration Settings()
+        {
+            var config = new ConfigurationBuilder().AddInMemoryCollection().Build();
+            config["DefinitionRelease:DevOrganizationId"]=Owner;
+            return config;
+        }
         private const string Owner = "C8AD4589F26842E7A1AEFBAEFC979C9B";
         [TestMethod]
         public async Task PreviewFlagsConflictsAndDestinationOnlyWithoutChangingWatermark()
@@ -24,7 +46,7 @@ namespace LagoVista.IoT.Web.Common.Tests
                 {"_id", id}, {"Organization", new BsonDocument("Id", Owner)}, {"LastUpdatedDate", $"2026-12-{day:00}T00:00:00Z"} };
             var preview = await CollectionReplicationController.CompareAsync(manifest,
                 new[] { Row("model", 1), Row("new", 1), Row("same", 1), Row("changed", 3) },
-                new[] { Row("model", 2), Row("extra", 1), Row("same", 1), Row("changed", 1) }, default);
+                new[] { Row("model", 2), Row("extra", 1), Row("same", 1), Row("changed", 1) }, default, Owner, Owner);
             Assert.IsTrue(preview.Comparison.IsPreview);
             CollectionAssert.AreEqual(new[] { "model" }, preview.PotentialConflicts);
             CollectionAssert.AreEqual(new[] { "extra" }, preview.Comparison.DestinationOnly);
@@ -43,13 +65,13 @@ namespace LagoVista.IoT.Web.Common.Tests
             var manifest = new CollectionReplicationManifest { Enabled=true, CollectionName="InstitutionalGlossaryTerm" };
             var local = Row("term", target);
             var result = await CollectionReplicationController.CompareAsync(manifest, new[] { Row("term", Owner) },
-                new[] { local, Row("extra", target), Row("outside", "other") }, default, target);
+                new[] { local, Row("extra", target), Row("outside", "other") }, default, target, Owner);
             CollectionAssert.AreEqual(new[] { "term" }, result.Comparison.Unchanged);
             CollectionAssert.AreEqual(new[] { "extra" }, result.Comparison.DestinationOnly);
             Assert.AreEqual(target, local["Organization"]["Id"].AsString);
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
-            var controller = new CollectionReplicationController(null, env.Object, null, null);
+            var controller = new CollectionReplicationController(null, env.Object, null, null, Settings());
             var input = new DestinationPreviewInput { CollectionName=manifest.CollectionName,
                 FullSourceJson=new[] { Row("term", Owner).ToJson() }, SourceInventoryCount=2 };
             Assert.IsFalse((await controller.DestinationPreviewAsync(input)).Successful);
@@ -64,7 +86,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             var store = new Mock<IApplicationDataStore>(MockBehavior.Strict);
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x => x.EnvironmentName).Returns("DEV");
-            var controller = new CollectionReplicationController(store.Object, env.Object, null, null);
+            var controller = new CollectionReplicationController(store.Object, env.Object, null, null, Settings());
             var item = new CollectionReplicationManifest { CollectionName="InstitutionalGlossaryTerm", ETag="v1", LastSyncDate=DateTime.UtcNow };
             var date = item.LastSyncDate;
             store.Setup(x => x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(), It.IsAny<CancellationToken>())).ReturnsAsync(item);

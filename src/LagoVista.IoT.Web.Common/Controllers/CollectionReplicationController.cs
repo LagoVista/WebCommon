@@ -1,3 +1,8 @@
+using Microsoft.Extensions.Configuration;
+using LagoVista.Core.Interfaces;
+using LagoVista.Core.Security;
+using System.Net.Http;
+using JsonConvert = Newtonsoft.Json.JsonConvert;
 using LagoVista.CloudStorage.Storage;
 using LagoVista.CloudStorage.Storage.ConnectionSettings;
 using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
@@ -75,9 +80,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
     [Route("api/sysadmin/collection-replication")]
     public sealed class CollectionReplicationController : ControllerBase
     {
-        // DEV commissioning only. These stable manifest IDs are independent of individual document IDs.
-        private const string Owner = "C8AD4589F26842E7A1AEFBAEFC979C9B";
-        private static readonly Dictionary<string,string> Approved = new Dictionary<string,string>(StringComparer.Ordinal)
+        private readonly IConfiguration _config;
+        private string Owner => _config["DefinitionRelease:DevOrganizationId"];
+        private string Target => Dev ? Owner : _config["DefinitionRelease:LiveOrganizationId"];
+        private bool Coordinator => !Dev && String.Equals(_config["DefinitionRelease:Mode"], "Coordinator", StringComparison.OrdinalIgnoreCase)
+            && (String.Equals(_environment.EnvironmentName,"LIVE",StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(_environment.EnvironmentName,"Production",StringComparison.OrdinalIgnoreCase));
+        private static bool Valid(string id) => Guid.TryParseExact(id,"N",out var value) && value != Guid.Empty;
+        private bool Local => (Dev || Coordinator) && Valid(Target);
+        internal static readonly Dictionary<string,string> Approved = new Dictionary<string,string>(StringComparer.Ordinal)
         {
             ["RegistryModelRecord"] = "B04E555AFCC84DD2A759B99E8C91DC64",
             ["InstitutionalGlossaryTerm"] = "CCC48F7449264F4188F0A17C405A725B"
@@ -87,8 +98,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private readonly IApplicationDataStorageSettings _settings;
         private readonly IMongoStorageClientFactory _factory;
         public CollectionReplicationController(IApplicationDataStore store, IWebHostEnvironment environment,
-            IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory)
+            IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory, IConfiguration config)
         {
+            _config = config;
             _store = store;
             _environment = environment;
             _settings = settings;
@@ -97,15 +109,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         private bool Dev => String.Equals(_environment.EnvironmentName, "DEV", StringComparison.OrdinalIgnoreCase)
             || String.Equals(_environment.EnvironmentName, "Development", StringComparison.OrdinalIgnoreCase);
-        private bool Allowed(string collection) => Dev && collection != null && Approved.ContainsKey(collection);
+        private bool Allowed(string collection) => Dev && Valid(Owner) && collection != null && Approved.ContainsKey(collection);
         private Task<CollectionReplicationManifest> Load(string collection, CancellationToken ct) =>
-            _store.GetAsync<CollectionReplicationManifest>(new StorageKey(Approved[collection], Owner), ct);
+            _store.GetAsync<CollectionReplicationManifest>(new StorageKey(Approved[collection], Target), ct);
 
-        [McpEndpoint("replication-manifest-list", FamilyId="sys", DevOnly=true, Description="List saved DEV ApplicationData manifests and sync status.")]
+        [McpEndpoint("replication-manifest-list", FamilyId="sys", Description="List saved local ApplicationData manifests and sync status.")]
         [HttpGet("manifests")]
         public async Task<InvokeResult<List<CollectionReplicationManifest>>> ListAsync(CancellationToken ct = default)
         {
-            if (!Dev) return InvokeResult<List<CollectionReplicationManifest>>.FromError("DEV only.");
+            if (!Local) return InvokeResult<List<CollectionReplicationManifest>>.FromError("Configure the local organization and role.");
             var items = new List<CollectionReplicationManifest>();
             foreach (var name in Approved.Keys)
             {
@@ -115,11 +127,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<List<CollectionReplicationManifest>>.Create(items);
         }
 
-        [McpEndpoint("replication-manifest-save", FamilyId="sys", DevOnly=true, Description="Save DEV manifest for RegistryModelRecord or InstitutionalGlossaryTerm. Supply explicit recordIds (empty for all scoped records), excludedFields and enabled. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
+        [McpEndpoint("replication-manifest-save", FamilyId="sys", Description="Save local manifest for RegistryModelRecord or InstitutionalGlossaryTerm. Supply explicit recordIds (empty for all scoped records), excludedFields and enabled. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
         [HttpPost("manifests")]
         public async Task<InvokeResult<CollectionReplicationManifest>> SaveAsync([FromBody] ReplicationSettingsInput input, CancellationToken ct = default)
         {
-            if (!Allowed(input?.CollectionName) || input.RecordIds == null || input.ExcludedFields == null ||
+            if (!Local || input?.CollectionName == null || !Approved.ContainsKey(input.CollectionName) || input.RecordIds == null || input.ExcludedFields == null ||
                 input.RecordIds.Any(String.IsNullOrWhiteSpace) || input.ExcludedFields.Any(field =>
                     String.IsNullOrWhiteSpace(field) || field.Contains('.') || field.StartsWith("$") ||
                     field == "_id" || field == "Organization" || field == "LastUpdatedDate"))
@@ -131,7 +143,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var item = current ?? new CollectionReplicationManifest
             {
                 Id = NormalizedId32.Parse(Approved[input.CollectionName]),
-                Organization = EntityHeader.Create(Owner, "Software Logistics"), CollectionName = input.CollectionName
+                Organization = EntityHeader.Create(Target, _config[Dev ? "DefinitionRelease:DevOrganizationName" : "DefinitionRelease:LiveOrganizationName"] ?? "Software Logistics"), CollectionName = input.CollectionName
             };
             if (input.ResetLastSyncDate || !item.RecordIds.ToHashSet().SetEquals(input.RecordIds) ||
                 !item.ExcludedFields.ToHashSet().SetEquals(input.ExcludedFields))
@@ -196,7 +208,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 destination.Select(row => row["_id"]).Distinct().Count() != destination.Length)
                 return InvokeResult<ReplicationPreview>.FromError("Expected unique string IDs and DEV Software Logistics ownership.");
             var source = await MongoApplicationDataReplication.ReadSourceAsync(Database(), Owner, manifest.Scope(), ct);
-            return InvokeResult<ReplicationPreview>.Create(await CompareAsync(manifest, source, destination, ct));
+            return InvokeResult<ReplicationPreview>.Create(await CompareAsync(manifest, source, destination, ct, Owner, Owner));
         }
 
         [McpEndpoint("replication-destination-preview", FamilyId="sys",
@@ -204,7 +216,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         [HttpPost("destination-preview")]
         public async Task<InvokeResult<ReplicationPreview>> DestinationPreviewAsync([FromBody] DestinationPreviewInput input, CancellationToken ct = default)
         {
-            var target = Dev ? Owner : Environment.GetEnvironmentVariable("APTIX_REPLICATION_DESTINATION_ORG_ID");
+            if (!Local || !Valid(Owner)) return InvokeResult<ReplicationPreview>.FromError("Configure organization mapping.");
+            var target = Target;
             if (String.IsNullOrWhiteSpace(target) || !Guid.TryParseExact(target, "N", out var parsed) || parsed == Guid.Empty)
                 return InvokeResult<ReplicationPreview>.FromError("A verified destination Software Logistics organization ID must be configured.");
             if (input?.CollectionName == null || !Approved.ContainsKey(input.CollectionName) ||
@@ -221,26 +234,133 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 return InvokeResult<ReplicationPreview>.FromError("Expected unique IDs and Software Logistics DEV ownership.");
             var scope = new CollectionReplicationManifest { Enabled = true, CollectionName = input.CollectionName };
             var local = await MongoApplicationDataReplication.ReadSourceAsync(Database(), target, scope.Scope(), ct);
-            var preview = await CompareAsync(scope, source, local, ct, target);
+            var preview = await CompareAsync(scope, source, local, ct, target, Owner);
             preview.Destination = "Local ApplicationData";
             return InvokeResult<ReplicationPreview>.Create(preview);
         }
 
+        private static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false });
+
+        [McpEndpoint("replication-pull-preview", FamilyId="sys", Description="Coordinator only. Pull the full approved DEV collection and compare the enabled local manifest scope. Returns IDs only. No writes.")]
+        [HttpGet("pull-preview/{collection}")]
+        public async Task<InvokeResult<ReplicationPreview>> PullAsync([FromRoute] string collection,
+            [FromServices] ISignedServiceHttpClientSettings signing, CancellationToken ct = default)
+        {
+            if (!Coordinator || !Local || !Valid(Owner) || collection == null || !Approved.ContainsKey(collection) ||
+                !Uri.TryCreate(_config["DefinitionRelease:DevBaseUrl"], UriKind.Absolute, out var root) ||
+                root.Scheme != "https" || root.UserInfo.Length != 0)
+                return InvokeResult<ReplicationPreview>.FromError("Configured coordinator, DEV HTTPS endpoint and approved collection required.");
+            var manifest = await Load(collection, ct);
+            if (manifest == null || !manifest.Enabled || manifest.CollectionName != collection)
+                return InvokeResult<ReplicationPreview>.FromError("Enabled matching manifest required.");
+            var url = new Uri(root, "/api/collection-replication/export/" + collection);
+            var path = url.PathAndQuery;
+            var headers = new SignedRequestHeaderBuilder().BuildHeaders(
+                new SignedRequestHeaderBuildContext
+                {
+                    Profile = SignedRequestCanonicalProfile.ServiceHttpV1,
+                    RequestId = Guid.NewGuid().ToString("N").ToUpperInvariant(),
+                    DateUtc = DateTimeOffset.UtcNow,
+                    Version = String.IsNullOrWhiteSpace(signing.Version) ? "1" : signing.Version,
+                    AppKey = signing.AppKey,
+                    SigningKeyId = signing.ServiceSigningKeyId,
+                    PrivateKeyMaterial = signing.ServiceSigningPrivateKeyMaterial,
+                    Method = "GET", PathAndQuery = path, Body = Array.Empty<byte>()
+                });
+
+            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+            {
+                foreach (var header in headers)
+                    request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+
+                using var response = await Client.SendAsync(request,ct);
+                if (!response.IsSuccessStatusCode)
+                    return InvokeResult<ReplicationPreview>.FromError("DEV export failed: HTTP " + (int)response.StatusCode);
+                var batch = JsonConvert.DeserializeObject<ReplicationBatch>(await response.Content.ReadAsStringAsync(ct));
+                if (batch?.Records == null || batch.Collection != collection || batch.Owner != Owner || batch.Count != batch.Records.Length)
+                    return InvokeResult<ReplicationPreview>.FromError("Incomplete or mismatched DEV export.");
+                var source = batch.Records.Select(x=>BsonDocument.Parse(x)).ToArray();
+                if (source.Any(x=>x["Organization"]["Id"] != Owner || !x["_id"].IsString) ||
+                    source.Select(x=>x["_id"]).Distinct().Count()!=source.Length)
+                    return InvokeResult<ReplicationPreview>.FromError("Invalid source identity.");
+                var local = await MongoApplicationDataReplication.ReadSourceAsync(Database(),Target,manifest.Scope(),ct);
+                var preview = await CompareAsync(manifest,source,local,ct,Target,Owner);
+                preview.Destination = "Local ApplicationData (signed DEV pull)";
+                return InvokeResult<ReplicationPreview>.Create(preview);
+            }
+        }
+
         [NonAction]
         public static async Task<ReplicationPreview> CompareAsync(CollectionReplicationManifest manifest,
-            IReadOnlyList<BsonDocument> source, IReadOnlyList<BsonDocument> destination, CancellationToken ct, string target = Owner)
+            IReadOnlyList<BsonDocument> source, IReadOnlyList<BsonDocument> destination, CancellationToken ct, string target, string sourceOwner)
         {
             // Compare business data across organizations. Normalize headers to avoid treating extra EntityHeader metadata as a change.
             var owner = new BsonDocument("Id", target);
             var snapshots = destination.Select(row => (BsonDocument)row.DeepClone()).ToArray();
             foreach (var row in snapshots)
                 if (row["Organization"]["Id"] == target) row["Organization"] = owner;
-            var result = await MongoApplicationDataReplication.PreviewSnapshotAsync(manifest.Scope(), source, Owner, snapshots, owner, ct);
+            var result = await MongoApplicationDataReplication.PreviewSnapshotAsync(manifest.Scope(), source, sourceOwner, snapshots, owner, ct);
             var byId = source.ToDictionary(row => row["_id"].AsString);
             var updates = result.Updated.ToHashSet();
             var conflicts = snapshots.Where(row => updates.Contains(row["_id"].AsString) &&
                 !(Timestamp(row) < Timestamp(byId[row["_id"].AsString]))).Select(row => row["_id"].AsString).ToArray();
             return new ReplicationPreview { Comparison = result, PotentialConflicts = conflicts };
+        }
+    }
+
+    public sealed class ReplicationBatch
+    {
+        public string Collection { get; set; }
+        public string Owner { get; set; }
+        public int? Count { get; set; }
+        public string[] Records { get; set; }
+    }
+
+    [ApiController, RequireSignedRequest]
+    public sealed class CollectionReplicationExportController : ControllerBase
+    {
+        [HttpGet("api/collection-replication/export/{collection}")]
+        public async Task<IActionResult> ExportAsync(string collection, [FromServices] IConfiguration config,
+            [FromServices] IWebHostEnvironment env, [FromServices] ISignedRequestPublicKeySetStore keys,
+            [FromServices] IMongoStorageClientFactory factory, [FromServices] IApplicationDataStorageSettings settings,
+            CancellationToken ct)
+        {
+            var section = config.GetSection("DefinitionRelease");
+            var owner = section["DevOrganizationId"];
+            if (!(String.Equals(env.EnvironmentName,"DEV",StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(env.EnvironmentName,"Development",StringComparison.OrdinalIgnoreCase)) ||
+                !String.Equals(section["Mode"],"Exporter",StringComparison.OrdinalIgnoreCase) ||
+                !Guid.TryParseExact(owner,"N",out var id) || id == Guid.Empty ||
+                !CollectionReplicationController.Approved.ContainsKey(collection) ||
+                !Authorized(keys,section,Request.Headers[SignedRequestHeaders.AppKey].ToString(),
+                    Request.Headers[SignedRequestHeaders.SigningKeyId].ToString(),Request.Headers[SignedRequestHeaders.SignatureAlgorithm].ToString()))
+                return StatusCode(403);
+            var db = factory.GetDatabase(settings.BuildConnectionString(),settings.DatabaseName);
+            var rows = await MongoApplicationDataReplication.ReadSourceAsync(db, owner,
+                new ApplicationDataReplicationManifest { Enabled=true, CollectionName=collection },ct);
+            var json = new JsonWriterSettings { OutputMode=JsonOutputMode.CanonicalExtendedJson };
+            return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=rows.Count,
+                Records=rows.Select(x=>x.ToJson(json)).ToArray() });
+        }
+
+        private static bool Authorized(ISignedRequestPublicKeySetStore keys,IConfiguration section,string appKey,string signingKeyId,string algorithm)
+        {
+            if (String.IsNullOrWhiteSpace(appKey) ||
+                String.IsNullOrWhiteSpace(signingKeyId) ||
+                String.IsNullOrWhiteSpace(algorithm)) return false;
+
+            var matches = keys.Current?.Keys?.Where(key => key != null &&
+                String.Equals(key.AppKey, appKey, StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(key.KeyId, signingKeyId, StringComparison.OrdinalIgnoreCase) &&
+                String.Equals(SignedRequestSignatureAlgorithms.Normalize(key.Algorithm),
+                    SignedRequestSignatureAlgorithms.Normalize(algorithm), StringComparison.OrdinalIgnoreCase))
+                .Take(2).ToList();
+            if (matches?.Count != 1) return false;
+
+
+            return String.Equals(matches[0].SourceEnvironment,"live",StringComparison.OrdinalIgnoreCase) &&
+                new[] {"","2"}.Any(suffix=>section["AllowedCallerAppKey"+suffix]==appKey &&
+                    String.Equals(section["AllowedCallerEnvironment"+suffix],"live",StringComparison.OrdinalIgnoreCase));
         }
     }
 }
