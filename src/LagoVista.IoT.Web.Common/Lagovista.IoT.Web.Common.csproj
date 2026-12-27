@@ -11,7 +11,7 @@
     <PackageReference Include="KubernetesClient" />
     <PackageReference Include="LagoVista.UserAdmin" />
     <PackageReference Include="LagoVista.Core.Configuration" />
-    <PackageReference Include="LagoVista.CloudStorage" />
+    <PackageReference Include="LagoVista.CloudStorage" VersionOverride="7.1.34" />
     <PackageReference Include="LagoVista.IoT.Logging" />
     <PackageReference Include="LagoVista.Relational" />
     <PackageReference Include="LagoVista.Core.Rcg.Client" />
