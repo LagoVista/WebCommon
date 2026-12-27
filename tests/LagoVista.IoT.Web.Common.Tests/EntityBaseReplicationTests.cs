@@ -55,96 +55,43 @@ namespace LagoVista.IoT.Web.Common.Tests
             var filter = EntityBaseReplicationProvider.ScopeFilter(Type, Live);
             Assert.AreEqual(Live, filter["OwnerOrganization.Id"].AsString);
             Assert.AreEqual(Type, filter["EntityType"].AsString);
-            Assert.AreEqual(true, filter["IsDeleted"]["$ne"].AsBoolean);
+            Assert.IsFalse(filter.Contains("IsDeleted"));
         }
 
         [TestMethod]
-        public async Task VisibilityAndAuditDifferencesAreUnchangedEvenWhenLiveIsNewer()
+        public async Task DateOnlySelectionDoesNotCompareVisibilityAuditOrIcon()
         {
-            var source = EntityBaseReplicationProvider.Envelope(Row(Dev, true), Dev);
-            var local = EntityBaseReplicationProvider.Envelope(Row(Live, false), Live);
-            Assert.IsFalse(source["Payload"].AsBsonDocument.Contains("IsPublic"));
-            Assert.IsFalse(source["Payload"].AsBsonDocument.Contains("AuditHistory"));
-            var preview = await CollectionReplicationController.CompareAsync(
-                new CollectionReplicationManifest { CollectionName = Scope, Enabled = true },
-                new[] { source }, new[] { local }, CancellationToken.None, Live, Dev, Provider());
-            CollectionAssert.AreEqual(new[] { Id }, preview.Comparison.Unchanged.ToArray());
-            Assert.AreEqual(0, preview.Comparison.Updated.Count);
-            Assert.AreEqual(0, preview.PotentialConflicts.Length);
-        }
-
-        [DataTestMethod]
-        [DataRow("Value")]
-        [DataRow("value")]
-        public async Task LegacyIconWrapperIsEquivalentToCanonicalString(string wrapperKey)
-        {
-            var source = EntityBaseReplicationProvider.Envelope(
-                Row(Dev, true).Add("Icon", new BsonDocument(wrapperKey, "icon-ae-direction")), Dev);
-            var local = EntityBaseReplicationProvider.Envelope(
-                Row(Live, false).Add("Icon", "icon-ae-direction"), Live);
-            Assert.AreEqual("icon-ae-direction", source["Payload"]["Icon"].AsString);
-            var manifest = new CollectionReplicationManifest { CollectionName = Scope, Enabled = true };
-            var preview = await CollectionReplicationController.CompareAsync(
-                manifest, new[] { source }, new[] { local }, CancellationToken.None, Live, Dev, Provider());
-            CollectionAssert.AreEqual(new[] { Id }, preview.Comparison.Unchanged.ToArray());
-            Assert.AreEqual(0, preview.PotentialConflicts.Length);
-            var changed = EntityBaseReplicationProvider.Envelope(
-                Row(Dev, true).Add("Icon", new BsonDocument(wrapperKey, "icon-fo-gears-2")), Dev);
-            var changedPreview = await CollectionReplicationController.CompareAsync(
-                manifest, new[] { changed }, new[] { local }, CancellationToken.None, Live, Dev, Provider());
-            CollectionAssert.AreEqual(new[] { Id }, changedPreview.Comparison.Updated.ToArray());
-            CollectionAssert.AreEqual(new[] { Id }, changedPreview.PotentialConflicts);
-            var next = EntityBaseReplicationProvider.BuildDocument(changed, Row(Live, false), Owner, User, "test", "now");
-            Assert.AreEqual("icon-fo-gears-2", next["Icon"].AsString);
-            Assert.IsFalse(next["IsPublic"].AsBoolean);
+            var source=EntityBaseReplicationProvider.Envelope(Row(Dev,true).Add("Icon",new BsonDocument("Value","icon-ae-direction")),Dev);
+            var local=EntityBaseReplicationProvider.Envelope(Row(Live,false).Add("Icon","icon-ae-direction"),Live);
+            var manifest=new CollectionReplicationManifest { CollectionName=Scope,Enabled=true,LastSyncDate=new DateTime(2026,5,2,0,0,0,DateTimeKind.Utc) };
+            var before=await CollectionReplicationController.CompareAsync(manifest,new[]{source},new[]{local},default,Live,Dev,Provider());
+            Assert.AreEqual(0,before.Comparison.Updated.Count);
+            manifest.LastSyncDate=new DateTime(2026,5,1,12,0,0,DateTimeKind.Utc);
+            var after=await CollectionReplicationController.CompareAsync(manifest,new[]{source},new[]{local},default,Live,Dev,Provider());
+            CollectionAssert.AreEqual(new[]{Id},after.Comparison.Updated);
+            Assert.AreEqual(0,after.PotentialConflicts.Length);
         }
 
         [TestMethod]
-        public void UpdatePreservesVisibilityPromotionOwnershipAuditAndIdentity()
+        public void CompleteSourceDocumentRetainsAllOtherFieldsOnInsertAndUpdate()
         {
-            var source = EntityBaseReplicationProvider.Envelope(Row(Dev, true, "new business text"), Dev);
-            var current = Row(Live, false).Add("OwnerUser", new BsonDocument("Id", Live)).Add("RatingsCount", 3);
-            var next = EntityBaseReplicationProvider.BuildDocument(source, current, Owner, User, "test", "2026-12-27T13:30:00Z");
-            Assert.AreEqual(Id, next["_id"].AsString);
-            Assert.AreEqual(Live, next["OwnerOrganization"]["Id"].AsString);
-            Assert.AreEqual(Live, next["OwnerUser"]["Id"].AsString);
-            Assert.IsFalse(next["IsPublic"].AsBoolean);
-            Assert.AreEqual(current["PublicPromotionDate"], next["PublicPromotionDate"]);
-            Assert.AreEqual(current["PublicPromotedBy"], next["PublicPromotedBy"]);
-            Assert.AreEqual(current["AuditHistory"], next["AuditHistory"]);
-            Assert.AreEqual(current["CreationDate"], next["CreationDate"]);
-            Assert.AreEqual(3, next["RatingsCount"].AsInt32);
-            Assert.AreEqual(5, next["Revision"].AsInt32);
-            Assert.AreEqual("new business text", next["Instructions"][0].AsString);
-            Assert.AreNotEqual(current["ETag"], next["ETag"]);
-            Assert.AreEqual(source["Payload"], EntityBaseReplicationProvider.Envelope(next, Live)["Payload"]);
-            // An already public destination stays public too.
-            var published = EntityBaseReplicationProvider.BuildDocument(source, Row(Live, true), Owner, User, "test", "now");
-            Assert.IsTrue(published["IsPublic"].AsBoolean);
+            var row=Row(Dev,true).Add("Icon",new BsonDocument("Value","icon-ae-direction"))
+                .Add("LastUpdatedBy",new BsonDocument("Id",Dev)).Add("ReadinessStatus","ready")
+                .Add("_storageVersion","source-token").Add("RatingsCount",7);
+            var source=EntityBaseReplicationProvider.Envelope(row,Dev);
+            var expected=(BsonDocument)row.DeepClone();
+            expected["OwnerOrganization"]=new BsonDocument("Id",Live).Add("Text",Owner.Text);
+            expected["CreatedBy"]=expected["LastUpdatedBy"]=new BsonDocument("Id",Id).Add("Text",User.Text);
+            foreach(var current in new[]{null,Row(Live,false)})
+                Assert.AreEqual(expected,EntityBaseReplicationProvider.BuildDocument(source,current,Owner,User,"test","ignored"));
+            Assert.AreEqual(row,source["Payload"].AsBsonDocument);
         }
 
         [TestMethod]
-        public void NewEntityPreservesIdButStartsPrivateUnderLiveOwner()
+        public void CredentialBearingPayloadRejectedAsAWhole()
         {
-            var source = EntityBaseReplicationProvider.Envelope(Row(Dev, true), Dev);
-            var next = EntityBaseReplicationProvider.BuildDocument(source, null, Owner, User, "test", "2026-12-27T13:30:00Z");
-            Assert.AreEqual(Id, next["_id"].AsString);
-            Assert.AreEqual(Type, next["EntityType"].AsString);
-            Assert.AreEqual(Live, next["OwnerOrganization"]["Id"].AsString);
-            Assert.IsFalse(next["IsPublic"].AsBoolean);
-            Assert.IsFalse(next.Contains("PublicPromotedBy"));
-            Assert.AreEqual(source["Payload"], EntityBaseReplicationProvider.Envelope(next, Live)["Payload"]);
-        }
-
-        [TestMethod]
-        public void CredentialBearingPayloadsCannotBeExportedOrApplied()
-        {
-            var row = Row(Dev, true).Add("Settings", new BsonDocument("ApiKey", "fixture-only"));
-            Assert.ThrowsException<InvalidOperationException>(() => EntityBaseReplicationProvider.Envelope(row, Dev));
-            var source = EntityBaseReplicationProvider.Envelope(Row(Dev, true), Dev);
-            source["Payload"].AsBsonDocument["IsPublic"] = true;
-            Assert.ThrowsException<InvalidOperationException>(() =>
-                EntityBaseReplicationProvider.BuildDocument(source, Row(Live, false), Owner, User, "test", "now"));
+            var row=Row(Dev,true).Add("Settings",new BsonDocument("ApiKey","fixture-only"));
+            Assert.ThrowsException<InvalidOperationException>(()=>EntityBaseReplicationProvider.Envelope(row,Dev));
         }
     }
 }

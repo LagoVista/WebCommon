@@ -31,6 +31,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
         bool Handles(string scope);
         Task<string[]> DiscoverAsync(EntityHeader organization, CancellationToken ct);
         Task<IReadOnlyList<BsonDocument>> ReadAsync(string scope, EntityHeader organization, bool source, CancellationToken ct);
+        Task<IReadOnlyList<BsonDocument>> ReadChangesAsync(string scope, EntityHeader organization, DateTimeOffset since, DateTimeOffset until, CancellationToken ct);
+        Task<IReadOnlyList<BsonDocument>> ReadIdsAsync(string scope, EntityHeader organization, string[] ids, CancellationToken ct);
+        Task<int> CountAsync(string scope, EntityHeader organization, CancellationToken ct);
         Task ValidateAsync(string scope, EntityHeader organization, IReadOnlyList<BsonDocument> source,
             IReadOnlyList<BsonDocument> destination, CancellationToken ct);
         bool IsRepairOnly(BsonDocument source, BsonDocument destination);
@@ -61,7 +64,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public ApplicationDataReplicationManifest Scope() => new ApplicationDataReplicationManifest
         {
-            CollectionName = CollectionName, Enabled = Enabled, RecordIds = RecordIds, ExcludedFields = ExcludedFields
+            CollectionName = CollectionName, Enabled = Enabled, RecordIds = RecordIds
         };
     }
 
@@ -235,9 +238,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return Microsoft.AspNetCore.Http.PathString.FromUriComponent(url.AbsolutePath).ToString() + url.Query;
         }
 
-        private async Task<HttpResponseMessage> FetchAsync(Uri root,string collection,CancellationToken ct)
+        private async Task<HttpResponseMessage> FetchAsync(Uri root,string collection,CancellationToken ct, DateTimeOffset? since = null, string[] ids = null)
         {
             var url = new Uri(root, "/api/collection-replication/export/" + Uri.EscapeDataString(collection));
+            if (since.HasValue)
+                url = new Uri(url.AbsoluteUri + "?since=" + Uri.EscapeDataString(since.Value.ToString("O")) +
+                    String.Concat((ids ?? Array.Empty<string>()).Select(id => "&recordIds=" + Uri.EscapeDataString(id))));
             var path = SignedExportPathAndQuery(url);
             var headers = new SignedRequestHeaderBuilder().BuildHeaders(
                 new SignedRequestHeaderBuildContext
@@ -368,17 +374,14 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<List<CollectionReplicationManifest>>.Create(items);
         }
 
-        [McpEndpoint("replication-manifest-save", FamilyId="sys", Description="Create or update one local manifest using a name from replication-collections. Enabling the LIVE manifest approves manual replication. Supply explicit recordIds (empty for all scoped records), excludedFields and enabled. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
+        [McpEndpoint("replication-manifest-save", FamilyId="sys", Description="Create or update one local manifest using a name from replication-collections. Enabling the LIVE manifest approves manual replication. Supply explicit recordIds (empty for all scoped records) and enabled. All fields replicate. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
         [HttpPost("manifests")]
         public async Task<InvokeResult<CollectionReplicationManifest>> SaveAsync([FromBody] ReplicationSettingsInput input, CancellationToken ct = default)
         {
-            if (!Local || input?.CollectionName == null || !Supported(input.CollectionName) || input.RecordIds == null || input.ExcludedFields == null ||
-                input.RecordIds.Any(String.IsNullOrWhiteSpace) || input.ExcludedFields.Any(field =>
-                    String.IsNullOrWhiteSpace(field) || field.Contains('.') || field.StartsWith("$") ||
-                    field == "_id" || field == "Organization" || field == "LastUpdatedDate"))
-                return InvokeResult<CollectionReplicationManifest>.FromError("Check approved DEV collection, explicit IDs and top-level exclusions.");
-            if (ProviderScope(input.CollectionName) && (input.RecordIds.Length != 0 || input.ExcludedFields.Length != 0))
-                return InvokeResult<CollectionReplicationManifest>.FromError("Provider scopes include all scoped records and use provider-owned exclusions; use empty IDs and exclusions.");
+            if (!Local || input?.CollectionName == null || !Supported(input.CollectionName) || input.RecordIds == null || input.RecordIds.Any(String.IsNullOrWhiteSpace))
+                return InvokeResult<CollectionReplicationManifest>.FromError("Check approved DEV collection and explicit IDs.");
+            if (ProviderScope(input.CollectionName) && input.RecordIds.Length != 0)
+                return InvokeResult<CollectionReplicationManifest>.FromError("Provider scopes include all scoped records; use empty IDs.");
             var current = await Load(input.CollectionName, ct);
             if (current != null && current.CollectionName != input.CollectionName)
                 return InvokeResult<CollectionReplicationManifest>.FromError("Manifest identity mismatch.");
@@ -396,8 +399,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 Id = NormalizedId32.Parse(ManifestId(input.CollectionName)),
                 Organization = EntityHeader.Create(Target, _config[Dev ? "DefinitionRelease:DevOrganizationName" : "DefinitionRelease:LiveOrganizationName"] ?? "Software Logistics"), CollectionName = input.CollectionName
             };
-            var scopeChanged = !item.RecordIds.ToHashSet().SetEquals(input.RecordIds) ||
-                !item.ExcludedFields.ToHashSet().SetEquals(input.ExcludedFields);
+            var scopeChanged = !item.RecordIds.ToHashSet().SetEquals(input.RecordIds);
             if (input.ResetLastSyncDate || scopeChanged)
                 item.LastSyncDate = null;
             if (scopeChanged)
@@ -410,7 +412,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 item.DisplayName = input.DisplayName.Trim();
             item.Enabled = input.Enabled;
             item.RecordIds = input.RecordIds;
-            item.ExcludedFields = input.ExcludedFields;
+            item.ExcludedFields = Array.Empty<string>();
             if (current == null) await _store.InsertAsync(item, ct);
             else await _store.UpdateAsync(item, ct);
             return InvokeResult<CollectionReplicationManifest>.Create(item);
@@ -424,13 +426,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             if (!Allowed(collection)) return InvokeResult<string[]>.FromError("Collection unavailable.");
             var provider = Provider(collection);
+            var until = DateDrivenReplication.CaptureSourceTime();
+            var since = lastUpdatedDate ?? DateDrivenReplication.Epoch;
             var rows = provider == null
-                ? await MongoApplicationDataReplication.ReadSourceAsync(Database(), Owner,
-                    new ApplicationDataReplicationManifest { Enabled = true, CollectionName = collection }, ct)
-                : await provider.ReadAsync(collection, Organization(Owner), true, ct);
+                ? (IReadOnlyList<BsonDocument>)await Database().GetCollection<BsonDocument>(collection)
+                    .Find(DateDrivenReplication.And(MongoApplicationDataReplication.Scope(Owner, null),
+                        DateDrivenReplication.Window(since, until))).ToListAsync(ct)
+                : await provider.ReadChangesAsync(collection, Organization(Owner), since, until, ct);
             var json = new JsonWriterSettings { OutputMode = JsonOutputMode.CanonicalExtendedJson };
-            return InvokeResult<string[]>.Create(rows.Where(row => !lastUpdatedDate.HasValue ||
-                !Timestamp(row).HasValue || Timestamp(row).Value >= lastUpdatedDate.Value).Select(row => row.ToJson(json)).ToArray());
+            return InvokeResult<string[]>.Create(rows.Select(row => row.ToJson(json)).ToArray());
         }
 
         [McpEndpoint("replication-source-inventory", FamilyId="sys", DevOnly=true, Description="Full scoped DEV ID and LastUpdatedDate inventory. Never filtered by the sync watermark.")]
@@ -448,15 +452,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<string[]>.Create(rows.Select(row => row.ToJson()).ToArray());
         }
 
-        private static DateTimeOffset? Timestamp(BsonDocument row)
-        {
-            if (!row.TryGetValue("LastUpdatedDate", out var value)) return null;
-            if (value.IsBsonDateTime) return value.ToUniversalTime();
-            return value.IsString && DateTimeOffset.TryParse(value.AsString, System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null;
-        }
-
-        [McpEndpoint("replication-preview", FamilyId="sys", DevOnly=true, Description="Compare enabled manifest to a complete supplied DEV snapshot (destinationJson array of BSON JSON strings with DEV ownership, [] for empty). No writes or watermark changes. Potential conflicts are a subset of proposed updates.")]
+        [McpEndpoint("replication-preview", FamilyId="sys", DevOnly=true, Description="Compare enabled manifest to a complete supplied DEV snapshot (destinationJson array of BSON JSON strings with DEV ownership, [] for empty). No writes or watermark changes. Selection is based on LastUpdatedDate.")]
         [HttpPost("preview")]
         public async Task<InvokeResult<ReplicationPreview>> PreviewAsync([FromBody] ReplicationPreviewInput input, CancellationToken ct = default)
         {
@@ -475,9 +471,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 destination.Select(row => row["_id"]).Distinct().Count() != destination.Length)
                 return InvokeResult<ReplicationPreview>.FromError("Expected unique string IDs and DEV Software Logistics ownership.");
             var provider = Provider(input.CollectionName);
+            var since = manifest.LastSyncDate.HasValue ? new DateTimeOffset(DateTime.SpecifyKind(manifest.LastSyncDate.Value,DateTimeKind.Utc)) : DateDrivenReplication.Epoch;
+            var until = DateDrivenReplication.CaptureSourceTime();
             var source = provider == null
-                ? await MongoApplicationDataReplication.ReadSourceAsync(Database(), Owner, manifest.Scope(), ct)
-                : await provider.ReadAsync(input.CollectionName, Organization(Owner), true, ct);
+                ? (IReadOnlyList<BsonDocument>)await Database().GetCollection<BsonDocument>(input.CollectionName)
+                    .Find(DateDrivenReplication.And(MongoApplicationDataReplication.Scope(Owner,manifest.RecordIds),
+                        DateDrivenReplication.Window(since,until))).ToListAsync(ct)
+                : await provider.ReadChangesAsync(input.CollectionName,Organization(Owner),since,until,ct);
             return InvokeResult<ReplicationPreview>.Create(await CompareAsync(manifest, source, destination, ct, Owner, Owner, provider));
         }
 
@@ -515,7 +515,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         private static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false });
 
-        [McpEndpoint("replication-pull-preview", FamilyId="sys", Description="Coordinator only. Pull the full approved DEV collection and compare the enabled local manifest scope. Returns IDs only. No writes.")]
+        [McpEndpoint("replication-pull-preview", FamilyId="sys", Description="Coordinator only. Pull DEV records updated since the manifest watermark. Returns IDs only. No writes.")]
         [HttpGet("pull-preview/{collection}")]
         public async Task<InvokeResult<ReplicationPreview>> PullAsync([FromRoute] string collection,
             CancellationToken ct = default)
@@ -594,59 +594,71 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var manifest = await Load(collection, ct);
             if (manifest == null || !manifest.Enabled || manifest.CollectionName != collection)
                 return InvokeResult<ReplicationPreview>.FromError("Enabled matching manifest required.");
-            using (var response = await FetchAsync(root,collection,ct))
+            var since = manifest.LastSyncDate.HasValue
+                ? new DateTimeOffset(DateTime.SpecifyKind(manifest.LastSyncDate.Value, DateTimeKind.Utc))
+                : DateDrivenReplication.Epoch;
+            using (var response = await FetchAsync(root,collection,ct,since,manifest.RecordIds))
             {
                 if (!response.IsSuccessStatusCode)
                     return InvokeResult<ReplicationPreview>.FromError("DEV export failed: HTTP " + (int)response.StatusCode);
                 var batch = JsonConvert.DeserializeObject<ReplicationBatch>(await response.Content.ReadAsStringAsync(ct));
-                if (batch?.Records == null || batch.Collection != collection || batch.Owner != Owner || batch.Count != batch.Records.Length)
-                    return InvokeResult<ReplicationPreview>.FromError("Incomplete or mismatched DEV export.");
+                if (batch?.Records == null || batch.Collection != collection || batch.Owner != Owner ||
+                    batch.Count != batch.Records.Length || !batch.SourceTimestamp.HasValue ||
+                    batch.SourceTimestamp.Value < since || !batch.TotalCount.HasValue || batch.TotalCount.Value < batch.Count)
+                    return InvokeResult<ReplicationPreview>.FromError("Incomplete or mismatched date-driven DEV export.");
                 var source = batch.Records.Select(x=>BsonDocument.Parse(x)).ToArray();
-                if (source.Any(x=>x["Organization"]["Id"] != Owner || !x["_id"].IsString) ||
-                    source.Select(x=>x["_id"]).Distinct().Count()!=source.Length)
-                    return InvokeResult<ReplicationPreview>.FromError("Invalid source identity.");
-                var db = Database();
-                var filter = new BsonDocument("Organization.Id", Target);
-                if (manifest.RecordIds.Length > 0)
-                    filter["_id"] = new BsonDocument("$in",new BsonArray(manifest.RecordIds));
-                var provider = Provider(collection);
-                var local = provider == null
-                    ? (IReadOnlyList<BsonDocument>)await db.GetCollection<BsonDocument>(collection).Find(filter).ToListAsync(ct)
-                    : await provider.ReadAsync(collection, Organization(Target), false, ct);
-                if (provider != null) await provider.ValidateAsync(collection, Organization(Target), source, local, ct);
-                var preview = await CompareAsync(manifest,source,local,ct,Target,Owner,provider);
-                preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : "Local product catalog (signed DEV pull)";
                 var ids = manifest.RecordIds.ToHashSet();
-                preview.DevRecordCount = source.Count(row=>ids.Count==0 || ids.Contains(row["_id"].AsString));
-                preview.LiveRecordCount = local.Count;
+                if (source.Any(x=>x["Organization"]["Id"] != Owner || !x["_id"].IsString ||
+                    (ids.Count > 0 && !ids.Contains(x["_id"].AsString)) ||
+                    DateDrivenReplication.Timestamp(x) < since || DateDrivenReplication.Timestamp(x) >= batch.SourceTimestamp.Value) ||
+                    source.Select(x=>x["_id"]).Distinct().Count()!=source.Length)
+                    return InvokeResult<ReplicationPreview>.FromError("Invalid source identity or date window.");
+                var db = Database();
+                var filter = MongoApplicationDataReplication.Scope(Target, manifest.RecordIds);
+                var provider = Provider(collection);
+                var incomingIds = source.Select(x=>x["_id"].AsString).ToArray();
+                var local = provider == null
+                    ? (IReadOnlyList<BsonDocument>)await db.GetCollection<BsonDocument>(collection)
+                        .Find(DateDrivenReplication.And(filter, DateDrivenReplication.Ids(incomingIds)))
+                        .Project<BsonDocument>(new BsonDocument("_id",1)).ToListAsync(ct)
+                    : await provider.ReadIdsAsync(collection, Organization(Target), incomingIds, ct);
+                if (provider != null) await provider.ValidateAsync(collection, Organization(Target), source, local, ct);
+                var preview = new ReplicationPreview {
+                    Comparison = DateDrivenReplication.Plan(collection,source,local),
+                    PotentialConflicts = Array.Empty<string>(),
+                    DevRecordCount = batch.TotalCount,
+                    LiveRecordCount = provider == null
+                        ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
+                        : await provider.CountAsync(collection,Organization(Target),ct)
+                };
+                preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : "Local product catalog (signed DEV pull)";
                 if (confirmation == null && recordCheck)
                     await RecordCheckAsync(manifest,preview,"Check",ct);
-                // An explicit check updates metadata and therefore its ETag. Bind the
-                // token to the new manifest version, not the pre-check version.
                 preview.ManifestVersion = manifest.ETag;
                 preview.PreviewToken = SnapshotToken(manifest, source, local);
                 if (confirmation == null) return InvokeResult<ReplicationPreview>.Create(preview);
-                if (confirmation.ExpectedVersion != manifest.ETag || confirmation.PreviewToken != preview.PreviewToken ||
-                    preview.PotentialConflicts.Length > 0 || preview.Comparison.Failed.Count > 0)
-                    return InvokeResult<ReplicationPreview>.FromError("Preview changed or contains conflicts. Refresh and review.");
+                if (confirmation.ExpectedVersion != manifest.ETag || confirmation.PreviewToken != preview.PreviewToken)
+                    return InvokeResult<ReplicationPreview>.FromError("Preview changed. Refresh and review.");
                 var started = DateTime.UtcNow;
                 manifest.LastSyncAttemptDate = started;
-                await _store.UpdateAsync(manifest, ct);
-                var owner = new BsonDocument("Id",Target).Add("Text",manifest.Organization.Text);
+                await _store.UpdateAsync(manifest,ct);
                 var applied = provider == null
-                    ? await MongoApplicationDataReplication.ApplyScopedSnapshotAsync(manifest.Scope(),source,Owner,local,owner,db,ct)
+                    ? await DateDrivenReplication.ApplyAsync(collection,db.GetCollection<BsonDocument>(collection),filter,source,
+                        DateDrivenReplication.Header(Organization(Target)),DateDrivenReplication.Header(UserEntityHeader),ct)
                     : await provider.ApplyAsync(collection, Organization(Target), UserEntityHeader, source, local, preview.Comparison, ct);
                 preview.Comparison = applied;
                 preview.PreviewToken = null;
-                // On partial failure, the actual count is unknown until another check.
-                preview.LiveRecordCount = applied.Failed.Count == 0 ? local.Count + applied.Created.Count : (int?)null;
+                preview.LiveRecordCount = applied.Failed.Count == 0
+                    ? (provider == null ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
+                        : await provider.CountAsync(collection,Organization(Target),ct))
+                    : (int?)null;
                 manifest.DevRecordCount = preview.DevRecordCount;
                 manifest.LiveRecordCount = preview.LiveRecordCount;
                 if (applied.Created.Count + applied.Updated.Count > 0) manifest.LastAppliedDate = started;
                 if (applied.Failed.Count == 0)
                 {
-                    manifest.LastSyncDate = started;
-                    manifest.LastFullReconciliationDate = started;
+                    if (!manifest.LastSyncDate.HasValue) manifest.LastFullReconciliationDate = batch.SourceTimestamp.Value.UtcDateTime;
+                    manifest.LastSyncDate = batch.SourceTimestamp.Value.UtcDateTime;
                 }
                 await JournalAsync(manifest,preview,"Sync",started,ct);
                 await _store.UpdateAsync(manifest,ct);
@@ -661,33 +673,27 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             var ids = manifest.RecordIds.ToHashSet();
             var data = new BsonDocument("version",manifest.ETag).Add("collection",manifest.CollectionName ?? "")
-                .Add("source",new BsonArray(source.Where(x=>ids.Count==0 || ids.Contains(x["_id"].AsString)).OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)))
-                .Add("destination",new BsonArray(destination.OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)));
+                .Add("source",new BsonArray(source.Where(x=>ids.Count==0 || ids.Contains(x["_id"].AsString)).OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)
+                    .Select(x=>new BsonDocument("_id",x["_id"]).Add("LastUpdatedDate",new BsonDateTime(DateDrivenReplication.Timestamp(x).UtcDateTime)))))
+                .Add("destination",new BsonArray(destination.Select(x=>x["_id"].AsString).OrderBy(x=>x,StringComparer.Ordinal)));
             using var hash = System.Security.Cryptography.SHA256.Create();
             return Convert.ToBase64String(hash.ComputeHash(data.ToBson()));
         }
 
         [NonAction]
-        public static async Task<ReplicationPreview> CompareAsync(CollectionReplicationManifest manifest,
+        public static Task<ReplicationPreview> CompareAsync(CollectionReplicationManifest manifest,
             IReadOnlyList<BsonDocument> source, IReadOnlyList<BsonDocument> destination, CancellationToken ct, string target, string sourceOwner,
             ICollectionReplicationProvider provider = null)
         {
-            // Compare business data across organizations. Normalize headers to avoid treating extra EntityHeader metadata as a change.
-            var owner = new BsonDocument("Id", target);
-            var snapshots = destination.Select(row => (BsonDocument)row.DeepClone()).ToArray();
-            foreach (var row in snapshots)
-                if (row["Organization"]["Id"] == target) row["Organization"] = owner;
-            var scope = manifest.Scope();
-            // Domain managers set local audit timestamps. Compare portable values, but still
-            // use the original timestamps to flag independently updated destination records.
-            if (provider != null) scope.ExcludedFields = scope.ExcludedFields.Concat(new[] {"LastUpdatedDate"}).ToArray();
-            var result = await MongoApplicationDataReplication.PreviewSnapshotAsync(scope, source, sourceOwner, snapshots, owner, ct);
-            var byId = source.ToDictionary(row => row["_id"].AsString);
-            var updates = result.Updated.ToHashSet();
-            var conflicts = snapshots.Where(row => updates.Contains(row["_id"].AsString) &&
-                !(provider?.IsRepairOnly(byId[row["_id"].AsString],row) ?? false) &&
-                !(Timestamp(row) < Timestamp(byId[row["_id"].AsString]))).Select(row => row["_id"].AsString).ToArray();
-            return new ReplicationPreview { Comparison = result, PotentialConflicts = conflicts };
+            var since = manifest.LastSyncDate.HasValue
+                ? new DateTimeOffset(DateTime.SpecifyKind(manifest.LastSyncDate.Value, DateTimeKind.Utc))
+                : DateDrivenReplication.Epoch;
+            var ids = manifest.RecordIds.ToHashSet();
+            var selected = source.Where(row => row["Organization"]["Id"] == sourceOwner &&
+                (ids.Count == 0 || ids.Contains(row["_id"].AsString)) && DateDrivenReplication.Timestamp(row) >= since);
+            var local = destination.Where(row=>row["Organization"]["Id"] == target);
+            return Task.FromResult(new ReplicationPreview { Comparison = DateDrivenReplication.Plan(manifest.CollectionName,selected,local),
+                PotentialConflicts = Array.Empty<string>() });
         }
     }
 
@@ -696,6 +702,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string Collection { get; set; }
         public string Owner { get; set; }
         public int? Count { get; set; }
+        public int? TotalCount { get; set; }
+        public DateTimeOffset? SourceTimestamp { get; set; }
         public string[] Records { get; set; }
     }
 
@@ -706,7 +714,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public async Task<IActionResult> ExportAsync(string collection, [FromServices] IConfiguration config,
             [FromServices] IWebHostEnvironment env, [FromServices] ISignedRequestPublicKeySetStore keys,
             [FromServices] IMongoStorageClientFactory factory, [FromServices] IApplicationDataStorageSettings settings,
-            [FromServices] IEnumerable<ICollectionReplicationProvider> providers, CancellationToken ct)
+            [FromServices] IEnumerable<ICollectionReplicationProvider> providers, CancellationToken ct,
+            [FromQuery] DateTimeOffset? since = null, [FromQuery] string[] recordIds = null)
         {
             var section = config.GetSection("DefinitionRelease");
             var owner = section["DevOrganizationId"];
@@ -726,15 +735,24 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var names = await CollectionReplicationController.DiscoverWithProvidersAsync(db,org,registered,ct);
                 return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=names.Length, Records=names });
             }
+            // Old coordinators cannot safely interpret the complete-record protocol.
+            if (!since.HasValue) return StatusCode(409, "Date-driven coordinator upgrade required.");
+            var until = DateDrivenReplication.CaptureSourceTime();
+            if (since.Value > until) return StatusCode(409, "Source clock precedes stored watermark.");
             var provider = registered.SingleOrDefault(p=>p.Handles(collection));
             if (CollectionReplicationController.ProviderScope(collection) && provider == null) return StatusCode(403);
+            if (provider != null && recordIds?.Length > 0) return BadRequest("Provider scope does not accept record IDs.");
+            var filter = MongoApplicationDataReplication.Scope(owner,recordIds);
             var rows = provider == null
-                ? await MongoApplicationDataReplication.ReadSourceAsync(db, owner,
-                    new ApplicationDataReplicationManifest { Enabled=true, CollectionName=collection },ct)
-                : await provider.ReadAsync(collection, org, true, ct);
+                ? (IReadOnlyList<BsonDocument>)await db.GetCollection<BsonDocument>(collection)
+                    .Find(DateDrivenReplication.And(filter,DateDrivenReplication.Window(since.Value,until))).ToListAsync(ct)
+                : await provider.ReadChangesAsync(collection,org,since.Value,until,ct);
+            var total = provider == null
+                ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
+                : await provider.CountAsync(collection,org,ct);
             var json = new JsonWriterSettings { OutputMode=JsonOutputMode.CanonicalExtendedJson };
-            return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=rows.Count,
-                Records=rows.Select(x=>x.ToJson(json)).ToArray() });
+            return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=rows.Count, TotalCount=total,
+                SourceTimestamp=until, Records=rows.Select(x=>x.ToJson(json)).ToArray() });
         }
 
         private static bool Authorized(ISignedRequestPublicKeySetStore keys,IConfiguration section,string appKey,string signingKeyId,string algorithm)

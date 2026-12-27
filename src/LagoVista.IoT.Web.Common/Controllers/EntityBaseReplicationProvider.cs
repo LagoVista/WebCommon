@@ -18,7 +18,7 @@ using System.Threading.Tasks;
 namespace LagoVista.IoT.Web.Common.Controllers
 {
     // The manifest chooses a platform definition type, not a database, tenant or arbitrary query.
-    // Local publication, ownership, operational metadata and credentials never travel in the payload.
+    // Complete source documents are copied; only destination ownership and audit users are mapped.
     public sealed class EntityBaseReplicationProvider : ICollectionReplicationProvider
     {
         public const string Prefix = "entity-base:";
@@ -71,7 +71,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public static BsonDocument ScopeFilter(string type, string owner) =>
             new BsonDocument("OwnerOrganization.Id", owner).Add("EntityType", type)
-                .Add("IsDeleted", new BsonDocument("$ne", true)).Add("_id", new BsonDocument("$type", "string"));
+                .Add("_id", new BsonDocument("$type", "string"));
 
         public async Task<string[]> DiscoverAsync(EntityHeader organization, CancellationToken ct)
         {
@@ -81,55 +81,41 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 .Select(t => Prefix + t).Distinct(StringComparer.Ordinal).OrderBy(t => t, StringComparer.Ordinal).ToArray();
         }
 
-        private static readonly HashSet<string> Local = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "_id", "id", "StoredId", "EntityType", "Organization", "OwnerOrganization", "OwnerUser", "BusinessUnit",
-            "IsPublic", "PublicPromotedBy", "PublicPromotionDate", "DatabaseName", "ETag", "_etag",
-            "CreationDate", "CreatedBy", "LastUpdatedDate", "LastUpdatedBy", "Revision", "RevisionTimeStamp",
-            "AuditHistory", "AiEntitySessions", "ReadinessStatus", "ReadinessReport", "ReadinessChecks", "ChecklistStatus",
-            "MasterStatus", "IsDeleted", "DeletedBy", "DeletionDate", "DeprecatedBy", "DeprecationDate",
-            "ClonedFromId", "ClonedFromOrg", "ClonedRevision", "LastVectorIndexSha256Hex", "LastVectorIndexVersion",
-            "Sha256Hex", "Stars", "RatingsCount", "Ratings", "Discussions", "ShouldVectorIndex", "_t"
-        };
+        private static bool ContainsSensitive(BsonValue value) => value.IsBsonDocument
+            ? value.AsBsonDocument.Elements.Any(item=>Sensitive(item.Name) || ContainsSensitive(item.Value))
+            : value.IsBsonArray && value.AsBsonArray.Any(ContainsSensitive);
 
-        private static bool ContainsSensitive(BsonValue value)
+        public static BsonDocument Envelope(BsonDocument row, string organizationId)
         {
-            if (value.IsBsonDocument)
-                return value.AsBsonDocument.Elements.Any(e => Sensitive(e.Name) || ContainsSensitive(e.Value));
-            return value.IsBsonArray && value.AsBsonArray.Any(ContainsSensitive);
-        }
-
-        private static BsonDocument Payload(BsonDocument row)
-        {
-            var result = new BsonDocument();
-            foreach (var item in row.Elements.Where(e => !Local.Contains(e.Name)).OrderBy(e => e.Name, StringComparer.Ordinal))
-            {
-                if (Sensitive(item.Name) || ContainsSensitive(item.Value))
-                    throw new InvalidOperationException("EntityBase contains credential-bearing fields and requires a dedicated replication policy.");
-                // The Mongo LagoVistaIcon serializer reads legacy {Value: "..."} wrappers
-                // and writes strings. Compare that same logical value across environments.
-                var value = item.Value;
-                if (item.Name == "Icon" && value.IsBsonDocument && value.AsBsonDocument.ElementCount == 1)
-                {
-                    var icon = value.AsBsonDocument.GetValue("Value", value.AsBsonDocument.GetValue("value", BsonNull.Value));
-                    if (icon.IsString && !String.IsNullOrWhiteSpace(icon.AsString))
-                        value = icon;
-                }
-                result.Add(item.Name, value.DeepClone());
-            }
-            return result;
-        }
-
-        public static BsonDocument Envelope(BsonDocument row, string organizationId) =>
-            new BsonDocument("_id", row["_id"]).Add("Organization", new BsonDocument("Id", organizationId))
-                .Add("EntityType", row["EntityType"]).Add("Payload", Payload(row))
+            if (ContainsSensitive(row)) throw new InvalidOperationException("Credential-bearing EntityBase record requires a dedicated policy.");
+            return new BsonDocument("_id", row["_id"]).Add("Organization", new BsonDocument("Id", organizationId))
+                .Add("EntityType", row["EntityType"]).Add("Payload", row.DeepClone())
                 .Add("LastUpdatedDate", row.GetValue("LastUpdatedDate", BsonNull.Value));
+        }
 
         public async Task<IReadOnlyList<BsonDocument>> ReadAsync(string scope, EntityHeader organization, bool source, CancellationToken ct)
         {
             var rows = await Documents().Find(ScopeFilter(TypeName(scope), organization.Id)).ToListAsync(ct);
             return rows.Select(row => Envelope(row, organization.Id)).ToArray();
         }
+
+        public async Task<IReadOnlyList<BsonDocument>> ReadChangesAsync(string scope, EntityHeader organization,
+            DateTimeOffset since, DateTimeOffset until, CancellationToken ct)
+        {
+            var rows = await Documents().Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope),organization.Id),
+                DateDrivenReplication.Window(since,until))).ToListAsync(ct);
+            return rows.Select(row=>Envelope(row,organization.Id)).ToArray();
+        }
+
+        public async Task<IReadOnlyList<BsonDocument>> ReadIdsAsync(string scope, EntityHeader organization, string[] ids, CancellationToken ct)
+        {
+            var rows = await Documents().Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope),organization.Id),
+                DateDrivenReplication.Ids(ids))).ToListAsync(ct);
+            return rows.Select(row=>Envelope(row,organization.Id)).ToArray();
+        }
+
+        public async Task<int> CountAsync(string scope, EntityHeader organization, CancellationToken ct) =>
+            (int)await Documents().CountDocumentsAsync(ScopeFilter(TypeName(scope),organization.Id),cancellationToken:ct);
 
         public Task ValidateAsync(string scope, EntityHeader organization, IReadOnlyList<BsonDocument> source,
             IReadOnlyList<BsonDocument> destination, CancellationToken ct)
@@ -139,7 +125,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
             {
                 if (row.GetValue("EntityType", BsonNull.Value) != type ||
                     !row.GetValue("Payload", BsonNull.Value).IsBsonDocument ||
-                    row["Payload"].AsBsonDocument.Elements.Any(e => Local.Contains(e.Name) || Sensitive(e.Name) || ContainsSensitive(e.Value)))
+                    ContainsSensitive(row["Payload"]) || row["Payload"]["_id"] != row["_id"] || row["Payload"]["EntityType"] != type ||
+                    row["Payload"]["OwnerOrganization"]["Id"] != row["Organization"]["Id"])
                     throw new InvalidOperationException("Invalid EntityBase replication payload.");
             }
             return Task.CompletedTask;
@@ -147,38 +134,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public bool IsRepairOnly(BsonDocument source, BsonDocument destination) => false;
 
-        private static BsonDocument Header(EntityHeader value) =>
-            new BsonDocument("Id", value.Id).Add("Text", value.Text ?? "");
-
-        // Use the fresh destination document as the base; public promotion and all local
-        // operational fields remain intact. New records are private until promoted in LIVE.
         public static BsonDocument BuildDocument(BsonDocument source, BsonDocument current, EntityHeader organization,
             EntityHeader user, string databaseName, string now)
         {
-            var payload = source["Payload"].AsBsonDocument;
-            if (payload.Elements.Any(e => Local.Contains(e.Name) || Sensitive(e.Name) || ContainsSensitive(e.Value)))
-                throw new InvalidOperationException("Invalid EntityBase business payload.");
-            var id = source["_id"].AsString;
-            var document = current == null
-                ? new BsonDocument("_id", id).Add("StoredId", id).Add("EntityType", source["EntityType"])
-                    .Add("OwnerOrganization", Header(organization)).Add("IsPublic", false)
-                    .Add("IsDeleted", false).Add("DatabaseName", databaseName)
-                    .Add("CreationDate", now).Add("CreatedBy", Header(user)).Add("Revision", 1)
-                : (BsonDocument)current.DeepClone();
-            foreach (var key in document.Names.Where(name => !Local.Contains(name) && !Sensitive(name)).ToArray())
-                document.Remove(key);
-            foreach (var item in payload.Elements)
-                document[item.Name] = item.Value.DeepClone();
-            document["LastUpdatedDate"] = now;
-            document["LastUpdatedBy"] = Header(user);
-            document["ETag"] = Guid.NewGuid().ToString("N");
-            if (current != null)
-                document["Revision"] = current.GetValue("Revision", 0).ToInt32() + 1;
-            document["RevisionTimeStamp"] = now;
-            // Rebuildable hashes/index stamps must not claim to represent changed content.
-            document["Sha256Hex"] = BsonNull.Value;
-            document["LastVectorIndexSha256Hex"] = BsonNull.Value;
-            return document;
+            if (ContainsSensitive(source["Payload"])) throw new InvalidOperationException("Credential-bearing EntityBase record.");
+            return DateDrivenReplication.Copy(source["Payload"].AsBsonDocument,DateDrivenReplication.Header(organization),DateDrivenReplication.Header(user));
         }
 
         private async Task InvalidateAsync(string type, string org, string id, BsonDocument old, BsonDocument updated)
@@ -213,24 +173,14 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var create = comparison.Created.Contains(id);
                     var filter = ScopeFilter(type, organization.Id);
                     filter["_id"] = id;
-                    var current = await collection.Find(filter).FirstOrDefaultAsync(ct);
-                    if (create ? current != null : current == null || !Envelope(current, organization.Id).Equals(existing[id]))
-                        throw new InvalidOperationException("Destination changed after preview. Check again.");
-                    var replacement = BuildDocument(byId[id], current, organization, user, _settings.DatabaseName,
-                        DateTime.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture));
-                    if (create)
-                        await collection.InsertOneAsync(replacement, cancellationToken: ct);
-                    else
-                    {
-                        filter.Add("ETag", current.GetValue("ETag", BsonNull.Value));
-                        var written = await collection.ReplaceOneAsync(filter, replacement, cancellationToken: ct);
-                        if (written.MatchedCount != 1) throw new InvalidOperationException("Destination changed during synchronization. Check again.");
-                    }
-                    await InvalidateAsync(type, organization.Id, id, current, replacement);
-                    (create ? result.Created : result.Updated).Add(id);
+                    existing.TryGetValue(id,out var previous);
+                    var current = previous == null ? null : previous["Payload"].AsBsonDocument;
+                    var replacement = BuildDocument(byId[id],current,organization,user,_settings.DatabaseName,null);
+                    var written = await collection.ReplaceOneAsync(filter,replacement,new ReplaceOptions { IsUpsert=true },ct);
+                    await InvalidateAsync(type,organization.Id,id,current,replacement);
+                    (written.UpsertedId != null ? result.Created : result.Updated).Add(id);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) { result.Failed[id] = ex is MongoWriteException ? "EntityBase write rejected; verify ID and destination scope." : ex.Message; }

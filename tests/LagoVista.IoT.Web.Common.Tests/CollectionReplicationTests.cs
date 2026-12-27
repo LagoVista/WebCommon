@@ -223,6 +223,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             b["value"]=1;
             Assert.AreEqual(first,Token());
             a["value"]=2;
+            Assert.AreEqual(first,Token());
+            a["LastUpdatedDate"]="2026-12-01T00:00:00Z";
             Assert.AreNotEqual(first,Token());
             var second=Token();
             m.ETag="two";
@@ -269,9 +271,9 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
         private const string Owner = "C8AD4589F26842E7A1AEFBAEFC979C9B";
         [TestMethod]
-        public async Task PreviewFlagsConflictsAndDestinationOnlyWithoutChangingWatermark()
+        public async Task PreviewSelectsOnlySourceDatesWithoutChangingWatermark()
         {
-            var manifest = new CollectionReplicationManifest { Enabled = true, CollectionName = "RegistryModelRecord", LastSyncDate = DateTime.UtcNow };
+            var manifest = new CollectionReplicationManifest { Enabled = true, CollectionName = "RegistryModelRecord", LastSyncDate = new DateTime(2026,12,2,0,0,0,DateTimeKind.Utc) };
             var date = manifest.LastSyncDate;
             BsonDocument Row(string id, int day) => new BsonDocument {
                 {"_id", id}, {"Organization", new BsonDocument("Id", Owner)}, {"LastUpdatedDate", $"2026-12-{day:00}T00:00:00Z"} };
@@ -279,11 +281,11 @@ namespace LagoVista.IoT.Web.Common.Tests
                 new[] { Row("model", 1), Row("new", 1), Row("same", 1), Row("changed", 3) },
                 new[] { Row("model", 2), Row("extra", 1), Row("same", 1), Row("changed", 1) }, default, Owner, Owner);
             Assert.IsTrue(preview.Comparison.IsPreview);
-            CollectionAssert.AreEqual(new[] { "model" }, preview.PotentialConflicts);
-            CollectionAssert.AreEqual(new[] { "extra" }, preview.Comparison.DestinationOnly);
-            CollectionAssert.AreEqual(new[] { "new" }, preview.Comparison.Created);
-            CollectionAssert.AreEqual(new[] { "same" }, preview.Comparison.Unchanged);
-            Assert.AreEqual(2, preview.Comparison.Updated.Count);
+            Assert.AreEqual(0,preview.PotentialConflicts.Length);
+            Assert.AreEqual(0,preview.Comparison.DestinationOnly.Count);
+            Assert.AreEqual(0,preview.Comparison.Created.Count);
+            Assert.AreEqual(0,preview.Comparison.Unchanged.Count);
+            CollectionAssert.AreEqual(new[]{"changed"},preview.Comparison.Updated);
             Assert.AreEqual(date, manifest.LastSyncDate);
         }
 
@@ -297,8 +299,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             var local = Row("term", target);
             var result = await CollectionReplicationController.CompareAsync(manifest, new[] { Row("term", Owner) },
                 new[] { local, Row("extra", target), Row("outside", "other") }, default, target, Owner);
-            CollectionAssert.AreEqual(new[] { "term" }, result.Comparison.Unchanged);
-            CollectionAssert.AreEqual(new[] { "extra" }, result.Comparison.DestinationOnly);
+            CollectionAssert.AreEqual(new[] { "term" }, result.Comparison.Updated);
+            Assert.AreEqual(0,result.Comparison.DestinationOnly.Count);
             Assert.AreEqual(target, local["Organization"]["Id"].AsString);
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
