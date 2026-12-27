@@ -16,6 +16,41 @@ namespace LagoVista.IoT.Web.Common.Tests
     public class CollectionReplicationTests
     {
         [TestMethod]
+        public async Task CatalogControlsEveryManifestAndBlocksReservedCollections()
+        {
+            var config=Settings();
+            var env=new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
+            var prefix="DefinitionRelease:ApprovedApplicationDataCollections:";
+            config[prefix+"0"]="ExamplePlatformRecord";
+            config[prefix+"1"]="InstitutionalGlossaryTerm";
+            config[prefix+"2"]="CollectionReplicationRun";
+            config[prefix+"3"]="bad/path";
+            var api=new CollectionReplicationController(store.Object,env.Object,null,null,config,null,null);
+            CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","ExamplePlatformRecord"},api.Collections().Result);
+            foreach(var name in new[]{"InstitutionalGlossaryTerm","CollectionReplicationRun","Unapproved","bad/path"})
+            {
+                Assert.IsFalse((await api.SaveAsync(new ReplicationSettingsInput { CollectionName=name,
+                    RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() })).Successful);
+                Assert.IsFalse((await api.HistoryAsync(name)).Successful);
+                Assert.IsFalse((await api.InventoryAsync(name)).Successful);
+            }
+            store.Setup(x=>x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(),It.IsAny<CancellationToken>()))
+                .ReturnsAsync((CollectionReplicationManifest)null);
+            store.Setup(x=>x.InsertAsync(It.IsAny<CollectionReplicationManifest>(),It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            var request=new ReplicationSettingsInput { CollectionName="ExamplePlatformRecord",RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() };
+            var saved=await api.SaveAsync(request);
+            Assert.IsTrue(saved.Successful);
+            Assert.AreEqual(request.CollectionName,saved.Result.CollectionName);
+            Assert.IsFalse(saved.Result.Enabled);
+            request.CollectionName="RegistryModelRecord";
+            var registry=await api.SaveAsync(request);
+            Assert.AreNotEqual(registry.Result.Id,saved.Result.Id);
+            Assert.AreEqual("B04E555AFCC84DD2A759B99E8C91DC64",registry.Result.Id.ToString().ToUpperInvariant());
+        }
+
+        [TestMethod]
         public void RegistryHistoryReportsChangesAndFailuresSeparately()
         {
             var date = new DateTime(2026,12,27,9,57,11,DateTimeKind.Utc);
@@ -37,8 +72,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
             var controller = new CollectionReplicationController(null,env.Object,null,null,Settings(),null,null);
-            Assert.IsFalse((await controller.SyncAsync(new SyncConfirmation { ExpectedVersion="a", PreviewToken="b" })).Successful);
-            Assert.IsFalse((await controller.SyncAsync(null)).Successful);
+            Assert.IsFalse((await controller.SyncAsync("RegistryModelRecord", new SyncConfirmation { ExpectedVersion="a", PreviewToken="b" })).Successful);
+            Assert.IsFalse((await controller.SyncAsync("RegistryModelRecord", null)).Successful);
         }
 
         [TestMethod]
@@ -123,7 +158,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             const string target = "11111111111111111111111111111111";
             BsonDocument Row(string id, string org) => new BsonDocument {
                 { "_id", id }, { "Organization", new BsonDocument("Id", org) }, { "Term", "Department" } };
-            var manifest = new CollectionReplicationManifest { Enabled=true, CollectionName="InstitutionalGlossaryTerm" };
+            var manifest = new CollectionReplicationManifest { Enabled=true, CollectionName="RegistryModelRecord" };
             var local = Row("term", target);
             var result = await CollectionReplicationController.CompareAsync(manifest, new[] { Row("term", Owner) },
                 new[] { local, Row("extra", target), Row("outside", "other") }, default, target, Owner);
@@ -148,7 +183,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x => x.EnvironmentName).Returns("DEV");
             var controller = new CollectionReplicationController(store.Object, env.Object, null, null, Settings(), null, null);
-            var item = new CollectionReplicationManifest { CollectionName="InstitutionalGlossaryTerm", ETag="v1", LastSyncDate=DateTime.UtcNow };
+            var item = new CollectionReplicationManifest { CollectionName="RegistryModelRecord", ETag="v1", LastSyncDate=DateTime.UtcNow };
             var date = item.LastSyncDate;
             store.Setup(x => x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(), It.IsAny<CancellationToken>())).ReturnsAsync(item);
             store.Setup(x => x.UpdateAsync(item, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);

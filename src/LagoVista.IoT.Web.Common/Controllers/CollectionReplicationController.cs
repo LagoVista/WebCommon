@@ -122,11 +122,38 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 String.Equals(_environment.EnvironmentName,"Production",StringComparison.OrdinalIgnoreCase));
         private static bool Valid(string id) => Guid.TryParseExact(id,"N",out var value) && value != Guid.Empty;
         private bool Local => (Dev || Coordinator) && Valid(Target);
-        internal static readonly Dictionary<string,string> Approved = new Dictionary<string,string>(StringComparer.Ordinal)
+        private readonly Dictionary<string,string> Approved;
+
+        // Both exporter and coordinator must explicitly approve the same platform collection.
+        internal static Dictionary<string,string> Catalog(IConfiguration config)
         {
-            ["RegistryModelRecord"] = "B04E555AFCC84DD2A759B99E8C91DC64",
-            ["InstitutionalGlossaryTerm"] = "CCC48F7449264F4188F0A17C405A725B"
-        };
+            var result = new Dictionary<string,string>(StringComparer.Ordinal)
+            {
+                ["RegistryModelRecord"] = "B04E555AFCC84DD2A759B99E8C91DC64"
+            };
+            var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                "InstitutionalGlossaryTerm", "CollectionReplicationManifest", "CollectionReplicationRun",
+                "ApplicationDataReplicationManifest", "RegistryModelRecord"
+            };
+            foreach (var entry in config.GetSection("DefinitionRelease:ApprovedApplicationDataCollections").GetChildren())
+            {
+                var name = entry.Value;
+                if (String.IsNullOrWhiteSpace(name) ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(name, @"\A[A-Za-z][A-Za-z0-9_]*\z") ||
+                    !reserved.Add(name)) continue;
+                using var sha = System.Security.Cryptography.SHA256.Create();
+                var key = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes("ApplicationData:" + name));
+                result.Add(name, Convert.ToHexString(key,0,16));
+            }
+            return result;
+        }
+
+        [HttpGet("collections")]
+        public InvokeResult<string[]> Collections()
+        {
+            if (!Local) return InvokeResult<string[]>.FromError("Configure the local organization and role.");
+            return InvokeResult<string[]>.Create(Approved.Keys.ToArray());
+        }
         private readonly IApplicationDataStore _store;
         private readonly IWebHostEnvironment _environment;
         private readonly IApplicationDataStorageSettings _settings;
@@ -140,6 +167,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             this.signing = signing;
             _config = config;
+            Approved = Catalog(config);
             _store = store;
             _environment = environment;
             _settings = settings;
@@ -152,27 +180,30 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private Task<CollectionReplicationManifest> Load(string collection, CancellationToken ct) =>
             _store.GetAsync<CollectionReplicationManifest>(new StorageKey(Approved[collection], Target), ct);
 
-        [HttpGet("history/RegistryModelRecord")]
-        public async Task<InvokeResult<RegistrySyncHistory>> HistoryAsync(CancellationToken ct = default)
+        [HttpGet("history/{collection}")]
+        public async Task<InvokeResult<RegistrySyncHistory>> HistoryAsync([FromRoute] string collection, CancellationToken ct = default)
         {
             if (!Local) return InvokeResult<RegistrySyncHistory>.FromError("Configure the local organization and role.");
-            const string registry = "RegistryModelRecord";
+            if (collection == null || !Approved.ContainsKey(collection))
+                return InvokeResult<RegistrySyncHistory>.FromError("Collection unavailable.");
             var db = Database();
             var rows = await db.GetCollection<BsonDocument>("CollectionReplicationRun")
-                .Find(new BsonDocument("Organization.Id",Target).Add("CollectionName",registry))
+                .Find(new BsonDocument("Organization.Id",Target).Add("CollectionName",collection))
                 .Sort(new BsonDocument("StartedUtc",-1)).Limit(20).ToListAsync(ct);
             var history = new RegistrySyncHistory { Runs = rows.Select(RegistrySyncRun.FromJournal).ToArray() };
             var ids = history.Runs.SelectMany(r=>r.Created.Concat(r.Updated).Concat(r.DestinationOnly).Concat(r.Failed.Keys))
                 .Distinct().ToArray();
             if (ids.Length > 0)
             {
-                var models = await db.GetCollection<BsonDocument>(registry)
+                var models = await db.GetCollection<BsonDocument>(collection)
                     .Find(new BsonDocument("Organization.Id",Target).Add("_id",new BsonDocument("$in",new BsonArray(ids))))
-                    .Project<BsonDocument>(new BsonDocument("_id",1).Add("Definition.Name",1)).ToListAsync(ct);
+                    .Project<BsonDocument>(new BsonDocument("_id",1).Add("Definition.Name",1).Add("Name",1)).ToListAsync(ct);
                 foreach (var model in models)
                     if (model.TryGetValue("Definition",out var def) && def.IsBsonDocument &&
                         def.AsBsonDocument.TryGetValue("Name",out var name) && name.IsString)
                         history.Names[model["_id"].AsString] = name.AsString;
+                    else if (model.TryGetValue("Name",out var title) && title.IsString)
+                        history.Names[model["_id"].AsString] = title.AsString;
             }
             return InvokeResult<RegistrySyncHistory>.Create(history);
         }
@@ -186,12 +217,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
             foreach (var name in Approved.Keys)
             {
                 var item = await Load(name, ct);
-                if (item != null) items.Add(item);
+                if (item?.CollectionName == name) items.Add(item);
             }
             return InvokeResult<List<CollectionReplicationManifest>>.Create(items);
         }
 
-        [McpEndpoint("replication-manifest-save", FamilyId="sys", Description="Save local manifest for RegistryModelRecord or InstitutionalGlossaryTerm. Supply explicit recordIds (empty for all scoped records), excludedFields and enabled. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
+        [McpEndpoint("replication-manifest-save", FamilyId="sys", Description="Save local manifest for an approved ApplicationData collection. Supply explicit recordIds (empty for all scoped records), excludedFields and enabled. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
         [HttpPost("manifests")]
         public async Task<InvokeResult<CollectionReplicationManifest>> SaveAsync([FromBody] ReplicationSettingsInput input, CancellationToken ct = default)
         {
@@ -201,6 +232,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     field == "_id" || field == "Organization" || field == "LastUpdatedDate"))
                 return InvokeResult<CollectionReplicationManifest>.FromError("Check approved DEV collection, explicit IDs and top-level exclusions.");
             var current = await Load(input.CollectionName, ct);
+            if (current != null && current.CollectionName != input.CollectionName)
+                return InvokeResult<CollectionReplicationManifest>.FromError("Manifest identity mismatch.");
             if (current == null ? !String.IsNullOrEmpty(input.ExpectedVersion) :
                 String.IsNullOrEmpty(input.ExpectedVersion) || current.ETag != input.ExpectedVersion)
                 return InvokeResult<CollectionReplicationManifest>.FromError("Manifest version changed. Reload before saving.");
@@ -313,13 +346,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return await PullCoreAsync(collection, null, ct);
         }
 
-        [HttpPost("sync/RegistryModelRecord")]
-        public async Task<InvokeResult<ReplicationPreview>> SyncAsync([FromBody] SyncConfirmation confirmation, CancellationToken ct = default)
+        [HttpPost("sync/{collection}")]
+        public async Task<InvokeResult<ReplicationPreview>> SyncAsync([FromRoute] string collection, [FromBody] SyncConfirmation confirmation, CancellationToken ct = default)
         {
             if (!Coordinator || String.IsNullOrWhiteSpace(confirmation?.ExpectedVersion) ||
                 String.IsNullOrWhiteSpace(confirmation.PreviewToken))
                 return InvokeResult<ReplicationPreview>.FromError("Coordinator and confirmed preview required.");
-            return await PullCoreAsync("RegistryModelRecord", confirmation, ct);
+            return await PullCoreAsync(collection, confirmation, ct);
         }
 
         private async Task<InvokeResult<ReplicationPreview>> PullCoreAsync(string collection, SyncConfirmation confirmation, CancellationToken ct)
@@ -405,7 +438,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             IEnumerable<BsonDocument> destination)
         {
             var ids = manifest.RecordIds.ToHashSet();
-            var data = new BsonDocument("version",manifest.ETag)
+            var data = new BsonDocument("version",manifest.ETag).Add("collection",manifest.CollectionName ?? "")
                 .Add("source",new BsonArray(source.Where(x=>ids.Count==0 || ids.Contains(x["_id"].AsString)).OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)))
                 .Add("destination",new BsonArray(destination.OrderBy(x=>x["_id"].AsString,StringComparer.Ordinal)));
             using var hash = System.Security.Cryptography.SHA256.Create();
@@ -453,7 +486,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 String.Equals(env.EnvironmentName,"Development",StringComparison.OrdinalIgnoreCase)) ||
                 !String.Equals(section["Mode"],"Exporter",StringComparison.OrdinalIgnoreCase) ||
                 !Guid.TryParseExact(owner,"N",out var id) || id == Guid.Empty ||
-                !CollectionReplicationController.Approved.ContainsKey(collection) ||
+                collection == null || !CollectionReplicationController.Catalog(config).ContainsKey(collection) ||
                 !Authorized(keys,section,Request.Headers[SignedRequestHeaders.AppKey].ToString(),
                     Request.Headers[SignedRequestHeaders.SigningKeyId].ToString(),Request.Headers[SignedRequestHeaders.SignatureAlgorithm].ToString()))
                 return StatusCode(403);
