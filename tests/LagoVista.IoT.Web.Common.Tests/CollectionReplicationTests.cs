@@ -5,6 +5,8 @@ using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using MongoDB.Bson;
+using MongoDB.Driver;
+using System.Collections.Generic;
 using Moq;
 using System;
 using System.Threading;
@@ -15,20 +17,39 @@ namespace LagoVista.IoT.Web.Common.Tests
     [TestClass]
     public class CollectionReplicationTests
     {
-        [TestMethod]
-        public async Task CatalogControlsEveryManifestAndBlocksReservedCollections()
+        private sealed class FixtureController : CollectionReplicationController
         {
-            var config=Settings();
+            private readonly IMongoDatabase db;
+            public FixtureController(IApplicationDataStore store,IWebHostEnvironment env,IMongoDatabase database)
+                : base(store,env,null,null,Settings(),null,null) { db=database; }
+            protected override IMongoDatabase Database()=>db;
+        }
+
+        private static IAsyncCursor<T> Rows<T>(params T[] values)
+        {
+            var cursor=new Mock<IAsyncCursor<T>>();
+            cursor.SetupGet(x=>x.Current).Returns(values);
+            cursor.SetupSequence(x=>x.MoveNextAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true).ReturnsAsync(false);
+            return cursor.Object;
+        }
+
+        [TestMethod]
+        public async Task DiscoveryAndSingleCallApprovalUseScopedInventory()
+        {
             var env=new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
             var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
-            var prefix="DefinitionRelease:ApprovedApplicationDataCollections:";
-            config[prefix+"0"]="ExamplePlatformRecord";
-            config[prefix+"1"]="InstitutionalGlossaryTerm";
-            config[prefix+"2"]="CollectionReplicationRun";
-            config[prefix+"3"]="bad/path";
-            var api=new CollectionReplicationController(store.Object,env.Object,null,null,config,null,null);
-            CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","ExamplePlatformRecord"},api.Collections().Result);
+            var db=new Mock<IMongoDatabase>(MockBehavior.Strict);
+            var rows=new Mock<IMongoCollection<BsonDocument>>();
+            db.Setup(x=>x.ListCollectionNamesAsync(It.IsAny<ListCollectionNamesOptions>(),It.IsAny<CancellationToken>()))
+                .Returns(()=>Task.FromResult(Rows("RegistryModelRecord","IntelligenceRegistryRecord","InstitutionalGlossaryTerm",
+                    "DevOpsCredential","CollectionReplicationRun","SecretDefinition","AgentSessionStorageRecord","bad/path")));
+            db.Setup(x=>x.GetCollection<BsonDocument>(It.IsAny<string>(),It.IsAny<MongoCollectionSettings>())).Returns(rows.Object);
+            rows.Setup(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
+                It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()))
+                .Returns(()=>Task.FromResult(Rows(new BsonDocument("_id","fixture"))));
+            var api=new FixtureController(store.Object,env.Object,db.Object);
+            CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","IntelligenceRegistryRecord"},(await api.CollectionsAsync()).Result);
             foreach(var name in new[]{"InstitutionalGlossaryTerm","CollectionReplicationRun","Unapproved","bad/path"})
             {
                 Assert.IsFalse((await api.SaveAsync(new ReplicationSettingsInput { CollectionName=name,
@@ -39,11 +60,13 @@ namespace LagoVista.IoT.Web.Common.Tests
             store.Setup(x=>x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(),It.IsAny<CancellationToken>()))
                 .ReturnsAsync((CollectionReplicationManifest)null);
             store.Setup(x=>x.InsertAsync(It.IsAny<CollectionReplicationManifest>(),It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
-            var request=new ReplicationSettingsInput { CollectionName="ExamplePlatformRecord",RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() };
+            var request=new ReplicationSettingsInput { Enabled=true,CollectionName="IntelligenceRegistryRecord",RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() };
             var saved=await api.SaveAsync(request);
             Assert.IsTrue(saved.Successful);
             Assert.AreEqual(request.CollectionName,saved.Result.CollectionName);
-            Assert.IsFalse(saved.Result.Enabled);
+            Assert.IsTrue(saved.Result.Enabled);
+            request.CollectionName="MissingDefinition";
+            Assert.IsFalse((await api.SaveAsync(request)).Successful);
             request.CollectionName="RegistryModelRecord";
             var registry=await api.SaveAsync(request);
             Assert.AreNotEqual(registry.Result.Id,saved.Result.Id);
@@ -123,7 +146,7 @@ namespace LagoVista.IoT.Web.Common.Tests
                 foreach (var parameter in method.GetParameters())
                     Assert.IsFalse(parameter.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), true));
             }
-            Assert.AreEqual(7, count);
+            Assert.AreEqual(8, count);
         }
 
         private static IConfiguration Settings()
