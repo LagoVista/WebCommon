@@ -279,6 +279,41 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
+        public async Task LegacyStorageMimeIsNormalizedWithoutChangingVerifiedBytes()
+        {
+            var item=MediaRevisionReplication.Select(Legacy("legacy","key",false)).Objects.Single();
+            var bucket=MediaRevisionReplication.Bucket(Source);
+            var stats=new Mock<IS3AdminRepo>(MockBehavior.Strict);
+            var stat=Stat("key"); stat.ContentType="png";
+            stats.Setup(x=>x.GetObjectOrNullAsync(bucket,"key",It.IsAny<CancellationToken>())).ReturnsAsync(stat);
+            var files=new Mock<ICloudFileStorageClient>(MockBehavior.Strict);
+            files.Setup(x=>x.ReadExistingFileAsync(bucket,"key")).ReturnsAsync(InvokeResult<byte[]>.Create(Bytes));
+            var described=(await MediaRevisionReplication.DescribeAsync(new[]{Legacy("legacy","key",false)},Source,stats.Object,default)).Single();
+            Assert.AreEqual("image/png",described.Objects.Single().SourceType);
+            var read=await MediaRevisionReplication.ReadSourceAsync(item,Source,stats.Object,files.Object,default);
+            Assert.AreEqual("image/png",read.Fingerprint.ContentType);
+            Assert.IsTrue(read.StorageContentTypeFallback);
+            Assert.AreEqual(Hash,read.Fingerprint.Sha256);
+            CollectionAssert.AreEqual(Bytes,read.Bytes);
+            Assert.AreEqual("application/octet-stream",MediaRevisionReplication.NormalizeContentType("invalid",null));
+            Assert.AreEqual("image/png",MediaRevisionReplication.NormalizeContentType("image/png","image/webp"));
+        }
+
+        [TestMethod]
+        public async Task SourceReadReportsHeadAndBodyLengthMismatchWithoutAcceptingBytes()
+        {
+            var item=MediaRevisionReplication.Select(Legacy("legacy","key",false)).Objects.Single();
+            var bucket=MediaRevisionReplication.Bucket(Source);
+            var stats=new Mock<IS3AdminRepo>(MockBehavior.Strict);
+            stats.Setup(x=>x.GetObjectOrNullAsync(bucket,"key",It.IsAny<CancellationToken>())).ReturnsAsync(Stat("key"));
+            var files=new Mock<ICloudFileStorageClient>(MockBehavior.Strict);
+            files.Setup(x=>x.ReadExistingFileAsync(bucket,"key")).ReturnsAsync(InvokeResult<byte[]>.Create(new byte[]{1,2}));
+            var failure=await Assert.ThrowsExceptionAsync<MediaSourceVerificationException>(()=>MediaRevisionReplication.ReadSourceAsync(item,Source,stats.Object,files.Object,default));
+            Assert.AreEqual("source-read-size-mismatch",failure.Code);
+            StringAssert.Contains(failure.Message,"HEAD size 3");
+        }
+
+        [TestMethod]
         public async Task SourceReadVerifiesSizeAndHashAndUsesReadOnlyPath()
         {
             var item=MediaRevisionReplication.Select(Legacy("one","key")).Objects.Single();
@@ -290,7 +325,8 @@ namespace LagoVista.IoT.Web.Common.Tests
                 .ReturnsAsync(InvokeResult<byte[]>.Create(Bytes)).ReturnsAsync(InvokeResult<byte[]>.Create(new byte[]{3,2,1}));
             var actual=await MediaRevisionReplication.ReadSourceAsync(item,Source,stats.Object,files.Object,default);
             Assert.AreEqual(Hash,actual.Fingerprint.Sha256);
-            await Assert.ThrowsExceptionAsync<InvalidOperationException>(()=>MediaRevisionReplication.ReadSourceAsync(item,Source,stats.Object,files.Object,default));
+            var mismatch=await Assert.ThrowsExceptionAsync<MediaSourceVerificationException>(()=>MediaRevisionReplication.ReadSourceAsync(item,Source,stats.Object,files.Object,default));
+            Assert.AreEqual("source-hash-mismatch",mismatch.Code);
         }
     }
 }

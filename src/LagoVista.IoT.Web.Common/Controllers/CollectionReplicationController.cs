@@ -285,7 +285,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 "?key=" + Uri.EscapeDataString(item.Key) + "&fingerprintOnly=" + (bytes ? "false" : "true"));
             using var response=await FetchSignedAsync(url,ct);
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException("Signed source object access failed: HTTP " + (int)response.StatusCode + ".");
+            {
+                var code=response.Headers.TryGetValues(MediaRevisionReplication.ErrorHeader,out var reasons)
+                    ? reasons.FirstOrDefault() : null;
+                throw new InvalidOperationException("Signed source object access failed: HTTP " + (int)response.StatusCode +
+                    (MediaRevisionReplication.KnownSourceError(code) ? " (" + code + ")." : "."));
+            }
             if (!bytes)
                 return new MediaObjectRead { Fingerprint=JsonConvert.DeserializeObject<MediaObjectFingerprint>(await response.Content.ReadAsStringAsync(ct)) };
             var data=await response.Content.ReadAsByteArrayAsync(ct);
@@ -314,6 +319,36 @@ namespace LagoVista.IoT.Web.Common.Controllers
             foreach (var missing in candidates.Select(x=>x["RecordId"].AsString).Where(id=>!present.Contains(id)))
                 result.Failed[missing]="Tracked MediaResource record is missing.";
             return InvokeResult<MediaTransferSummary>.Create(result);
+        }
+
+        [McpEndpoint("replication-tracked-media-verify", FamilyId="sys", DevOnly=true,
+            Description="Read-only DEV verification of one exact committed object belonging to a tracked MediaResource. Checks stored size, bytes and checksum, and reports diagnostic reason or content-type fallback. No bytes, URLs or writes.")]
+        [HttpGet("tracked-media-verify")]
+        public async Task<InvokeResult<MediaSourceVerificationResult>> VerifyTrackedMediaAsync(string resourceId,string key,CancellationToken ct=default)
+        {
+            if (!Allowed(MediaRevisionReplication.Scope) || _tracking?.IsSource(Owner)!=true ||
+                _mediaStats==null || _mediaFiles==null ||
+                Provider(MediaRevisionReplication.Scope) is not EntityBaseReplicationProvider provider)
+                return InvokeResult<MediaSourceVerificationResult>.FromError("Configured DEV tracked media source required.");
+            if (String.IsNullOrWhiteSpace(resourceId) || String.IsNullOrWhiteSpace(key))
+                return InvokeResult<MediaSourceVerificationResult>.FromError("Tracked resource ID and committed key are required.");
+            var rows=await provider.ReadIdsAsync(MediaRevisionReplication.Scope,Organization(Owner),new[]{resourceId},ct);
+            var item=rows.Count==1 ? MediaRevisionReplication.Resolve(rows[0],key) : null;
+            if (item==null) return InvokeResult<MediaSourceVerificationResult>.FromError("Tracked committed object not found.");
+            var result=new MediaSourceVerificationResult { ResourceId=item.ResourceId,RevisionId=item.RevisionId,
+                Key=item.Key,ExpectedSize=item.ExpectedSize };
+            try
+            {
+                var read=await MediaRevisionReplication.ReadSourceAsync(item,Owner,_mediaStats,_mediaFiles,ct);
+                result.Verified=true;
+                result.VerifiedSize=read.Fingerprint.Size;
+                result.ContentType=read.Fingerprint.ContentType;
+                result.StorageContentTypeFallback=read.StorageContentTypeFallback;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (MediaSourceVerificationException ex) { result.Error=ex.Code + ": " + ex.Message; }
+            catch (Exception ex) { result.Error="Source verification failed: " + ex.GetType().Name; }
+            return InvokeResult<MediaSourceVerificationResult>.Create(result);
         }
 
         [McpEndpoint("replication-collections", FamilyId="sys", Description="Discover eligible DEV ApplicationData collection names for manifest approval. No record data or writes.")]
@@ -928,7 +963,16 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 return File(read.Bytes,String.IsNullOrWhiteSpace(read.Fingerprint.ContentType) ? "application/octet-stream" : read.Fingerprint.ContentType);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception) { return StatusCode(409,"Source media object is missing or failed verification."); }
+            catch (MediaSourceVerificationException ex)
+            {
+                Response.Headers[MediaRevisionReplication.ErrorHeader]=ex.Code;
+                return StatusCode(409,ex.Message);
+            }
+            catch (Exception)
+            {
+                Response.Headers[MediaRevisionReplication.ErrorHeader]="source-error";
+                return StatusCode(409,"Source media object could not be exported.");
+            }
         }
 
         private static bool Authorized(ISignedRequestPublicKeySetStore keys,IConfiguration section,string appKey,string signingKeyId,string algorithm)

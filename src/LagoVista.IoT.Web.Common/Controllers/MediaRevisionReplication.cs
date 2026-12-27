@@ -47,6 +47,28 @@ namespace LagoVista.IoT.Web.Common.Controllers
     {
         public MediaObjectFingerprint Fingerprint { get; set; }
         public byte[] Bytes { get; set; }
+        public bool StorageContentTypeFallback { get; set; }
+    }
+
+    // One explicitly selected DEV object, verified on the server. No object bytes,
+    // signed URL, credential or storage-wide enumeration is exposed.
+    public sealed class MediaSourceVerificationResult
+    {
+        public string ResourceId { get; set; }
+        public string RevisionId { get; set; }
+        public string Key { get; set; }
+        public bool Verified { get; set; }
+        public long? ExpectedSize { get; set; }
+        public long? VerifiedSize { get; set; }
+        public string ContentType { get; set; }
+        public bool StorageContentTypeFallback { get; set; }
+        public string Error { get; set; }
+    }
+
+    public sealed class MediaSourceVerificationException : InvalidOperationException
+    {
+        public string Code { get; }
+        public MediaSourceVerificationException(string code,string message) : base(message) { Code=code; }
     }
 
     public sealed class MediaTransferSummary
@@ -71,6 +93,18 @@ namespace LagoVista.IoT.Web.Common.Controllers
     {
         public const string Scope = EntityBaseReplicationProvider.TrackedPrefix + "MediaResource";
         public const string HashHeader = "X-Replication-SHA256";
+        public const string ErrorHeader = "X-Replication-Error";
+        public static bool KnownSourceError(string code) =>
+            code=="source-missing" || code=="source-read-failed" || code=="source-read-size-mismatch" ||
+            code=="source-revision-size-mismatch" || code=="source-hash-mismatch" || code=="source-error";
+
+        // Older objects may have non-MIME storage metadata. Keep valid content types,
+        // otherwise use the committed resource's MIME type (or binary), not an invalid HTTP header.
+        private static string ValidMime(string value) =>
+            System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(value,out var parsed) ? parsed.ToString() : null;
+
+        public static string NormalizeContentType(string storageType,string revisionType) =>
+            ValidMime(storageType) ?? ValidMime(revisionType) ?? "application/octet-stream";
 
         public static string Bucket(string organizationId) => ("dtresource-" + organizationId).ToLowerInvariant();
 
@@ -218,7 +252,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var stat=stats[item.Key];
                 if (stat==null) { item.Error="Source object missing."; continue; }
                 item.SourceSize=stat.SizeBytes;
-                item.SourceType=stat.ContentType;
+                item.SourceType=NormalizeContentType(stat.ContentType,item.ContentType);
                 if (item.ExpectedSize.HasValue && item.ExpectedSize!=item.SourceSize)
                     item.Error="Source size differs from revision metadata.";
             }
@@ -250,17 +284,24 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             ct.ThrowIfCancellationRequested();
             var stat=await stats.GetObjectOrNullAsync(Bucket(org),item.Key,ct);
-            if (stat==null) throw new InvalidOperationException("Source object missing.");
+            if (stat==null) throw new MediaSourceVerificationException("source-missing","Source object missing.");
             var content=await files.ReadExistingFileAsync(Bucket(org),item.Key);
             ct.ThrowIfCancellationRequested();
             if (content==null || !content.Successful || content.Result==null)
-                throw new InvalidOperationException("Source object could not be read.");
+                throw new MediaSourceVerificationException("source-read-failed","Source object could not be read.");
             var bytes=content.Result;
+            if (stat.SizeBytes!=bytes.LongLength)
+                throw new MediaSourceVerificationException("source-read-size-mismatch",
+                    $"Source read length {bytes.LongLength} differs from storage HEAD size {stat.SizeBytes}.");
+            if ((item.ExpectedSize.HasValue && item.ExpectedSize.Value!=bytes.LongLength) ||
+                (item.SourceSize.HasValue && item.SourceSize.Value!=bytes.LongLength))
+                throw new MediaSourceVerificationException("source-revision-size-mismatch",
+                    $"Source read length {bytes.LongLength} differs from revision or preview size.");
             var fingerprint=new MediaObjectFingerprint { ResourceId=item.ResourceId,Key=item.Key,Size=bytes.LongLength,
-                Sha256=Digest(bytes),ContentType=stat.ContentType ?? item.ContentType };
-            if (stat.SizeBytes!=bytes.LongLength || !Matches(item,fingerprint))
-                throw new InvalidOperationException("Source object failed integrity verification.");
-            return new MediaObjectRead { Fingerprint=fingerprint, Bytes=bytes };
+                Sha256=Digest(bytes),ContentType=NormalizeContentType(stat.ContentType,item.ContentType) };
+            if (!Matches(item,fingerprint))
+                throw new MediaSourceVerificationException("source-hash-mismatch","Source object SHA-256 differs from revision metadata.");
+            return new MediaObjectRead { Fingerprint=fingerprint, Bytes=bytes, StorageContentTypeFallback=ValidMime(stat.ContentType)==null };
         }
 
         internal static string Failure(MediaRevisionObject item,string reason) =>
@@ -396,7 +437,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                             throw new InvalidOperationException("Received content failed size or SHA-256 verification.");
 
                         var uploaded=await files.AddFileAsync(bucket,item.Key,incoming.Bytes,
-                            item.SourceType ?? fingerprint.ContentType ?? item.ContentType ?? "application/octet-stream",rejectUpdates:true);
+                            MediaRevisionReplication.NormalizeContentType(item.SourceType,fingerprint.ContentType ?? item.ContentType),rejectUpdates:true);
                         // A conditional create can lose a race. Read the exact destination key and
                         // accept only identical bytes, even if the write returned an error.
                         await VerifyDestinationAsync(files,bucket,item,fingerprint,ct);
