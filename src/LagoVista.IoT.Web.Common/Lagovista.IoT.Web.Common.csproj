@@ -34,7 +34,4 @@
       <DependentUpon>T4ResourceGenerator.tt</DependentUpon>
     </Compile>
   </ItemGroup>
-  <Target Name="ReportStorageVersion" BeforeTargets="CoreCompile">
-    <Message Importance="high" Text="StorageReference: @(ReferencePath->WithMetadataValue('Filename','LagoVista.CloudStorage'))" />
-  </Target>
 </Project>
