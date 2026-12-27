@@ -158,7 +158,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private const string Registry = "RegistryModelRecord";
         internal const string Discovery = "_inventory";
         internal const string ProviderPrefix = "product-catalog:";
-        internal static bool ProviderScope(string name) => name?.StartsWith(ProviderPrefix, StringComparison.OrdinalIgnoreCase) == true;
+        internal static bool ProviderScope(string name) => name?.StartsWith(ProviderPrefix, StringComparison.OrdinalIgnoreCase) == true ||
+            name?.StartsWith(EntityBaseReplicationProvider.Prefix, StringComparison.OrdinalIgnoreCase) == true;
         private ICollectionReplicationProvider Provider(string scope) => _providers.SingleOrDefault(p=>p.Handles(scope));
         private bool Supported(string scope) => Eligible(scope) && (!ProviderScope(scope) || Provider(scope) != null);
         private EntityHeader Organization(string id) => EntityHeader.Create(id,
@@ -377,7 +378,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     field == "_id" || field == "Organization" || field == "LastUpdatedDate"))
                 return InvokeResult<CollectionReplicationManifest>.FromError("Check approved DEV collection, explicit IDs and top-level exclusions.");
             if (ProviderScope(input.CollectionName) && (input.RecordIds.Length != 0 || input.ExcludedFields.Length != 0))
-                return InvokeResult<CollectionReplicationManifest>.FromError("A product catalog scope includes its prerequisites and all scoped products; use empty IDs and exclusions.");
+                return InvokeResult<CollectionReplicationManifest>.FromError("Provider scopes include all scoped records and use provider-owned exclusions; use empty IDs and exclusions.");
             var current = await Load(input.CollectionName, ct);
             if (current != null && current.CollectionName != input.CollectionName)
                 return InvokeResult<CollectionReplicationManifest>.FromError("Manifest identity mismatch.");
@@ -508,7 +509,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 : await provider.ReadAsync(input.CollectionName, Organization(target), false, ct);
             if (provider != null) await provider.ValidateAsync(input.CollectionName, Organization(target), source, local, ct);
             var preview = await CompareAsync(scope, source, local, ct, target, Owner, provider);
-            preview.Destination = provider == null ? "Local ApplicationData" : "Local product catalog";
+            preview.Destination = provider == null ? "Local ApplicationData" : provider is EntityBaseReplicationProvider ? "Local EntityBase" : "Local product catalog";
             return InvokeResult<ReplicationPreview>.Create(preview);
         }
 
@@ -614,7 +615,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     : await provider.ReadAsync(collection, Organization(Target), false, ct);
                 if (provider != null) await provider.ValidateAsync(collection, Organization(Target), source, local, ct);
                 var preview = await CompareAsync(manifest,source,local,ct,Target,Owner,provider);
-                preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : "Local product catalog (signed DEV pull)";
+                preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : "Local product catalog (signed DEV pull)";
                 var ids = manifest.RecordIds.ToHashSet();
                 preview.DevRecordCount = source.Count(row=>ids.Count==0 || ids.Contains(row["_id"].AsString));
                 preview.LiveRecordCount = local.Count;

@@ -37,6 +37,7 @@ namespace LagoVista.IoT.Web.Common
             services.AddTransient<IMetricsBySessionRepo, Repos.MetricsBySessionRepo>();
             // Shared storage provider registration remains in WebCommon.
             services.AddTransient<IStorageRetentionPolicyStore, StorageRetentionPolicyStore>();
+            services.AddScoped<Controllers.ICollectionReplicationProvider, Controllers.EntityBaseReplicationProvider>();
             services.AddD3MDefinitions(D3MTypeRegistrationCatalog.Configure);
             services.AddPostgresMetricsStore();
             services.AddScoped<IPostgresAdminRepo, PostgresAdminRepo>();
