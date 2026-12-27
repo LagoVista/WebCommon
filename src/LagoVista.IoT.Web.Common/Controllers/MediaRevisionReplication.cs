@@ -95,8 +95,10 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private static bool Flag(BsonDocument doc, string field) => doc.GetValue(field, BsonNull.Value) == BsonBoolean.True;
         private static bool Same(string a, string b) => String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         private static bool Video(string mime) => mime?.StartsWith("video/", StringComparison.OrdinalIgnoreCase) == true;
+        // MongoDB serializes the nested MediaResourceRevision.Id as _id.
+        private static string RevisionId(BsonDocument revision) => Str(revision,"_id") ?? Str(revision,"Id");
         private static bool Uncommitted(BsonDocument revision, string pending) =>
-            (!String.IsNullOrWhiteSpace(pending) && Str(revision,"Id") == pending) ||
+            (!String.IsNullOrWhiteSpace(pending) && RevisionId(revision) == pending) ||
             Same(Header(revision,"Status"),"pending") || Same(Header(revision,"Status"),"failed");
         private static string Key(string value) => String.IsNullOrWhiteSpace(value) ? null : value.TrimStart('/');
 
@@ -117,7 +119,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var history = historyValue.IsBsonArray ? historyValue.AsBsonArray.Where(x=>x.IsBsonDocument)
                     .Select(x=>x.AsBsonDocument).ToArray() : Array.Empty<BsonDocument>();
                 var committed = history.Where(x=>!Uncommitted(x,pending) && !Video(Str(x,"MimeType"))).ToArray();
-                var currentRow = String.IsNullOrWhiteSpace(current) ? committed.FirstOrDefault() : committed.FirstOrDefault(x=>Str(x,"Id")==current);
+                var currentRow = String.IsNullOrWhiteSpace(current) ? committed.FirstOrDefault() : committed.FirstOrDefault(x=>RevisionId(x)==current);
                 if (!String.IsNullOrWhiteSpace(current) && currentRow == null)
                     throw new InvalidOperationException("Current revision is absent or not committed.");
 
@@ -149,7 +151,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var rootIsCurrent = currentRow == null || String.IsNullOrWhiteSpace(Str(currentRow,"StorageReferenceName"));
                 foreach (var revision in committed)
                 {
-                    var rev = Str(revision,"Id");
+                    var rev = RevisionId(revision);
                     var key = Key(Str(revision,"StorageReferenceName"));
                     var thumbnail = Key(Str(revision,"ThumbnailStorageReferenceName"));
                     // A committed revision explicitly describing bytes must have its own key,

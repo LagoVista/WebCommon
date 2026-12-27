@@ -27,7 +27,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             .Add("Payload",payload).Add("Organization",new BsonDocument("Id",Source)).Add("EntityType","MediaResource")
             .Add("LastUpdatedDate",new BsonDateTime(DateTime.UtcNow));
         private static BsonDocument Revision(string id,string key,string status="ready",string thumbnail=null) =>
-            new BsonDocument("Id",id).Add("StorageReferenceName",key).Add("Status",new BsonDocument("Id",status))
+            new BsonDocument("_id",id).Add("StorageReferenceName",key).Add("Status",new BsonDocument("Id",status))
                 .Add("ContentSize",Bytes.Length).Add("ContentSha256",Hash).Add("MimeType","image/png")
                 .Add("ThumbnailStorageReferenceName",thumbnail==null ? (BsonValue)BsonNull.Value : new BsonString(thumbnail));
         private static BsonDocument Legacy(string id,string key,bool withHash=true) => Row(id,
@@ -53,6 +53,26 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.IsNull(MediaRevisionReplication.Resolve(row,"pending.png"));
             Assert.IsNull(MediaRevisionReplication.Resolve(row,"unrelated.png"));
             Assert.AreEqual("old",MediaRevisionReplication.Resolve(row,"old.png").RevisionId);
+        }
+
+        [TestMethod]
+        public void PersistedMongoRevisionWithNullStatusResolvesCurrentAndPendingIds()
+        {
+            var current=Revision("current","current.media");
+            current["Status"]=BsonNull.Value;
+            var pending=Revision("pending","pending.media");
+            pending["Status"]=BsonNull.Value;
+            var row=Row("media",new BsonDocument("CurrentRevision","current").Add("PendingRevision","pending")
+                .Add("IsFileUpload",true).Add("StorageReferenceName","current.media")
+                .Add("ContentSize",Bytes.Length).Add("ContentSha256",Hash)
+                .Add("ResourceType",new BsonDocument("Id","picture"))
+                .Add("History",new BsonArray { current, pending }));
+            var record=MediaRevisionReplication.Select(row);
+            Assert.IsNull(record.Error);
+            Assert.AreEqual(1,record.Objects.Count);
+            Assert.AreEqual("current",record.Objects.Single().RevisionId);
+            Assert.AreEqual("current.media",record.Objects.Single().Key);
+            Assert.IsNull(MediaRevisionReplication.Resolve(row,"pending.media"));
         }
 
         [TestMethod]
