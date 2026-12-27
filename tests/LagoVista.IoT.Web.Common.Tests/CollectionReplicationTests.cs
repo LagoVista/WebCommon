@@ -56,7 +56,8 @@ namespace LagoVista.IoT.Web.Common.Tests
                 "ConversationFlowTransitionDefinition", "SopStateTemplateDefinition", "ArtifactMapperDefinition",
                 "ArtifactPurposeClusterSet", "GradingQualityStandardDocument", "GradingSpecificationDocument",
                 "EntityImprovementSpecificationDocument", "Dashboard", "TurnLibrary", "AuthScenarioDefinition",
-                "MbsPersonaDefinition", "TokenPricing", "future-products.v2", "2027 Rates", "UserGuide"
+                "MbsPersonaDefinition", "TokenPricing", "future-products.v2", "2027 Rates", "UserGuide",
+                "InstitutionalGlossaryTerm", "DevOpsCredential", "SecretDefinition", "AgentSessionStorageRecord", "Workstream"
             };
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
@@ -85,8 +86,9 @@ namespace LagoVista.IoT.Web.Common.Tests
             env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
             var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
             var api=new FixtureController(store.Object,env.Object,Inventory());
-            CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","IntelligenceRegistryRecord"},(await api.CollectionsAsync()).Result);
-            foreach(var name in new[]{"InstitutionalGlossaryTerm","CollectionReplicationRun","DevOpsCredential","AgentSessionStorageRecord","_inventory","system.views","SecretDefinition","bad/path"})
+            CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","IntelligenceRegistryRecord","InstitutionalGlossaryTerm",
+                "DevOpsCredential","AgentSessionStorageRecord","SecretDefinition"},(await api.CollectionsAsync()).Result);
+            foreach(var name in new[]{"CollectionReplicationRun","CollectionReplicationManifest","ApplicationDataReplicationManifest","_inventory","system.views","bad/path"})
             {
                 Assert.IsFalse((await api.SaveAsync(new ReplicationSettingsInput { CollectionName=name,
                     RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() })).Successful);
@@ -107,6 +109,22 @@ namespace LagoVista.IoT.Web.Common.Tests
             var registry=await api.SaveAsync(request);
             Assert.AreNotEqual(registry.Result.Id,saved.Result.Id);
             Assert.AreEqual("B04E555AFCC84DD2A759B99E8C91DC64",registry.Result.Id.ToString().ToUpperInvariant());
+        }
+
+        [TestMethod]
+        public async Task ProviderScopeCountCanUseExplicitRecordIds()
+        {
+            var provider = new Mock<ICollectionReplicationProvider>(MockBehavior.Strict);
+            var org = LagoVista.Core.Models.EntityHeader.Create(Owner, "Software Logistics");
+            var scope = "entity-base:AgentContext";
+            var ids = new[] { "fixture" };
+            provider.Setup(x=>x.ReadIdsAsync(scope,org,ids,It.IsAny<CancellationToken>()))
+                .ReturnsAsync((IReadOnlyList<BsonDocument>)new[] { new BsonDocument("_id","fixture") });
+            provider.Setup(x=>x.CountAsync(scope,org,It.IsAny<CancellationToken>())).ReturnsAsync(4);
+            Assert.AreEqual(1,await CollectionReplicationController.CountProviderScopeAsync(provider.Object,scope,org,ids,default));
+            Assert.AreEqual(4,await CollectionReplicationController.CountProviderScopeAsync(provider.Object,scope,org,Array.Empty<string>(),default));
+            provider.Verify(x=>x.ReadIdsAsync(scope,org,ids,It.IsAny<CancellationToken>()),Times.Once);
+            provider.Verify(x=>x.CountAsync(scope,org,It.IsAny<CancellationToken>()),Times.Once);
         }
 
         [TestMethod]
@@ -350,6 +368,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.IsNull(item.LastSyncDate);
             store.Verify(x => x.UpdateAsync(item, It.IsAny<CancellationToken>()), Times.Exactly(3));
             Assert.IsFalse((await controller.ReadAsync("DevOpsCredential")).Successful);
+            Assert.IsFalse((await controller.ReadAsync("entity-base:AgentContext")).Successful);
             env.SetupGet(x => x.EnvironmentName).Returns("Production");
             Assert.IsFalse((await controller.ReadAsync(item.CollectionName)).Successful);
             Assert.IsFalse((await controller.SaveAsync(request)).Successful);

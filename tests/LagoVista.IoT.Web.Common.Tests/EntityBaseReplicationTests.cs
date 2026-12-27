@@ -44,13 +44,14 @@ namespace LagoVista.IoT.Web.Common.Tests
                 .Add("IsDeleted", false);
 
         [TestMethod]
-        public void PlatformTypesAreDiscoveredWithoutTypeSpecificRegistration()
+        public void PersistedEntityTypesNeedNoClrTypeOrAttributeRegistration()
         {
             var provider = Provider();
             Assert.IsTrue(provider.Handles(Scope));
-            Assert.IsFalse(provider.Handles("entity-base:" + nameof(UserOwnedFixture)));
-            Assert.IsFalse(provider.Handles("entity-base:" + nameof(ProtectedFixture)));
-            Assert.IsFalse(provider.Handles("entity-base:UnregisteredType"));
+            Assert.IsTrue(provider.Handles("entity-base:" + nameof(UserOwnedFixture)));
+            Assert.IsTrue(provider.Handles("entity-base:" + nameof(ProtectedFixture)));
+            Assert.IsTrue(provider.Handles("entity-base:UnregisteredType"));
+            Assert.IsFalse(provider.Handles("entity-base:"));
             Assert.IsFalse(provider.Handles("product-catalog:fixture"));
             var filter = EntityBaseReplicationProvider.ScopeFilter(Type, Live);
             Assert.AreEqual(Live, filter["OwnerOrganization.Id"].AsString);
@@ -88,10 +89,18 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
-        public void CredentialBearingPayloadRejectedAsAWhole()
+        public async Task CompleteServerToServerPayloadPreservesNamedFieldsWithoutHeuristics()
         {
-            var row=Row(Dev,true).Add("Settings",new BsonDocument("ApiKey","fixture-only"));
-            Assert.ThrowsException<InvalidOperationException>(()=>EntityBaseReplicationProvider.Envelope(row,Dev));
+            const string type = "UnregisteredType";
+            var row=Row(Dev,true).Add("Settings",new BsonDocument("ApiKey","fixture-only").Add("SecretReference",BsonNull.Value));
+            row["EntityType"] = type;
+            var envelope = EntityBaseReplicationProvider.Envelope(row, Dev);
+            await Provider().ValidateAsync("entity-base:" + type, Owner, new[] { envelope }, Array.Empty<BsonDocument>(), default);
+            var copy = EntityBaseReplicationProvider.BuildDocument(envelope, null, Owner, User, "test", "ignored");
+            Assert.AreEqual(row["Settings"], copy["Settings"]);
+            Assert.AreEqual(Live, copy["OwnerOrganization"]["Id"].AsString);
+            await Assert.ThrowsExceptionAsync<InvalidOperationException>(() =>
+                Provider().ValidateAsync(Scope, Owner, new[] { envelope }, Array.Empty<BsonDocument>(), default));
         }
     }
 }

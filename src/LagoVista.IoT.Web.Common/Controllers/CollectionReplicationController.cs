@@ -167,6 +167,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
         internal static bool ProviderScope(string name) => name?.StartsWith(ProviderPrefix, StringComparison.OrdinalIgnoreCase) == true ||
             name?.StartsWith(EntityBaseReplicationProvider.Prefix, StringComparison.OrdinalIgnoreCase) == true;
         private ICollectionReplicationProvider Provider(string scope) => _providers.SingleOrDefault(p=>p.Handles(scope));
+        internal static async Task<int> CountProviderScopeAsync(ICollectionReplicationProvider provider, string scope, EntityHeader organization, string[] ids, CancellationToken ct) =>
+            ids?.Length > 0 ? (await provider.ReadIdsAsync(scope, organization, ids, ct)).Count :
+                await provider.CountAsync(scope, organization, ct);
         private bool Supported(string scope) => Eligible(scope) && (!ProviderScope(scope) || Provider(scope) != null);
         private EntityHeader Organization(string id) => EntityHeader.Create(id,
             _config[id == Owner ? "DefinitionRelease:DevOrganizationName" : "DefinitionRelease:LiveOrganizationName"] ?? "Software Logistics");
@@ -179,36 +182,18 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return names.Distinct(StringComparer.Ordinal).OrderBy(x=>x,StringComparer.Ordinal).ToArray();
         }
 
-        // Discovery is driven by the scoped DEV inventory, never a business naming convention.
+        // Manifests select business collections. Only the replication protocol's own
+        // state, Mongo system namespaces and invalid route/collection names are reserved.
         private static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            Discovery, nameof(CollectionReplicationManifest), "ApplicationDataReplicationManifest", "CollectionReplicationRun",
-            "InstitutionalGlossaryTerm", "DevOpsCredential", "VerificationCodeRecord", "InvitationRecord",
-            "OrgMembershipRecord", "AgentSessionStorageRecord", "AgentSessionChapterArchive", "ParticipantSession",
-            "IntelligenceSession", "AnonymousVisitorRecord", "VisitorConversation", "VisitorProfile", "VtmMeeting", "MemoryNote",
-            "ExternalIntelligenceHostRecord", "ExternalIntelligenceProvider", "AppInstanceRecord",
-            "BuildAgentRegistrationRecord", "BuildServerRegistrationRecord", "HostRepositoryEnrollmentApproval",
-            "KubernetesEnvironmentStatus", "ProvisionalEnvironmentRecord", "SoftwareComponent", "SoftwareComponentDefinitionFeedState",
-            "SoftwareComponentSyncCheckpoint", "ProcessExecution", "Workspace", "WorkspaceExecution",
-            "AuthCatalogMigration", "AuthCatalogMigrationBackup", "StorageMigrationStateRecord",
-            "D3MDestinationStageRecord", "D3MReleaseManifestRecord", "D3MReleasePayloadRecord",
-            "F452EngineeringWorkMigrationBackup", "EntityMigration202608Progress",
-            "SourceFile", "SourceIndexRevision", "SourceSymbol", "Workstream", "WorkstreamTask", "QuickFix",
-            "AarReviewAuthorityRecord", "ChangeRequestAuthorityRecord", "DevOpsActivityAuthorityRecord",
-            "FindingAuthorityRecord", "TaskAuthorityRecord", "WorkspaceAuthorityRecord", "WorkstreamAuthorityRecord",
-            "WorkstreamCoordinationAuthorityRecord"
+            Discovery, nameof(CollectionReplicationManifest), "ApplicationDataReplicationManifest", "CollectionReplicationRun"
         };
 
-        internal static bool Eligible(string name)
-        {
-            if (String.IsNullOrWhiteSpace(name) || Reserved.Contains(name) ||
-                name.StartsWith("system.",StringComparison.OrdinalIgnoreCase) ||
-                name == "." || name == ".." || name.Any(ch=>Char.IsControl(ch) || ch == '/' || ch == '\\' || ch == '$'))
-                return false;
-            return !System.Text.RegularExpressions.Regex.IsMatch(name,
-                "Credential|Secret|Password|PrivateKey|ApiKey|AccessToken|RefreshToken|SessionToken|SigningKey|ConnectionString",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-        }
+        internal static bool Eligible(string name) =>
+            !String.IsNullOrWhiteSpace(name) && !Reserved.Contains(name) &&
+            !name.StartsWith("system.",StringComparison.OrdinalIgnoreCase) &&
+            name != "." && name != ".." &&
+            !name.Any(ch=>Char.IsControl(ch) || ch == '/' || ch == '\\' || ch == '$');
 
         private static string ManifestId(string name)
         {
@@ -383,8 +368,6 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             if (!Local || input?.CollectionName == null || !Supported(input.CollectionName) || input.RecordIds == null || input.RecordIds.Any(String.IsNullOrWhiteSpace))
                 return InvokeResult<CollectionReplicationManifest>.FromError("Check approved DEV collection and explicit IDs.");
-            if (ProviderScope(input.CollectionName) && input.RecordIds.Length != 0)
-                return InvokeResult<CollectionReplicationManifest>.FromError("Provider scopes include all scoped records; use empty IDs.");
             var current = await Load(input.CollectionName, ct);
             if (current != null && current.CollectionName != input.CollectionName)
                 return InvokeResult<CollectionReplicationManifest>.FromError("Manifest identity mismatch.");
@@ -423,22 +406,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         protected virtual IMongoDatabase Database() => _factory.GetDatabase(_settings.BuildConnectionString(), _settings.DatabaseName);
 
-        [McpEndpoint("replication-source-read", FamilyId="sys", DevOnly=true, Description="Read approved Software Logistics DEV ApplicationData by collection with optional inclusive UTC lastUpdatedDate. Omit for full read. No manifest required.")]
+        // The legacy raw client export is retired; full business records (which may
+        // contain environment credentials until migrated) travel only over the signed peer route.
+        [McpEndpoint("replication-source-read", FamilyId="sys", DevOnly=true, Description="Legacy raw export is retired. Use source inventory or signed pull preview; complete record export is server-to-server only.")]
         [HttpGet("source/{collection}")]
-        public async Task<InvokeResult<string[]>> ReadAsync([FromRoute] string collection, [FromQuery] DateTimeOffset? lastUpdatedDate = null, CancellationToken ct = default)
-        {
-            if (!Allowed(collection)) return InvokeResult<string[]>.FromError("Collection unavailable.");
-            var provider = Provider(collection);
-            var until = DateDrivenReplication.CaptureSourceTime();
-            var since = lastUpdatedDate ?? DateDrivenReplication.Epoch;
-            var rows = provider == null
-                ? (IReadOnlyList<BsonDocument>)await Database().GetCollection<BsonDocument>(collection)
-                    .Find(DateDrivenReplication.And(MongoApplicationDataReplication.Scope(Owner, null),
-                        DateDrivenReplication.Window(since, until))).ToListAsync(ct)
-                : await provider.ReadChangesAsync(collection, Organization(Owner), since, until, ct);
-            var json = new JsonWriterSettings { OutputMode = JsonOutputMode.CanonicalExtendedJson };
-            return InvokeResult<string[]>.Create(rows.Select(row => row.ToJson(json)).ToArray());
-        }
+        public Task<InvokeResult<string[]>> ReadAsync([FromRoute] string collection, [FromQuery] DateTimeOffset? lastUpdatedDate = null, CancellationToken ct = default) =>
+            Task.FromResult(InvokeResult<string[]>.FromError("Full records are exported only by signed server-to-server replication. Use source inventory or signed pull preview."));
 
         [McpEndpoint("replication-source-inventory", FamilyId="sys", DevOnly=true, Description="Full scoped DEV ID and LastUpdatedDate inventory. Never filtered by the sync watermark.")]
         [HttpGet("inventory/{collection}")]
@@ -551,7 +524,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var count = provider == null
                 ? (int)await Database().GetCollection<BsonDocument>(collection).CountDocumentsAsync(
                     MongoApplicationDataReplication.Scope(Owner,manifest.RecordIds),cancellationToken:ct)
-                : await provider.CountAsync(collection,Organization(Owner),ct);
+                : await CountProviderScopeAsync(provider,collection,Organization(Owner),manifest.RecordIds,ct);
             var preview = new ReplicationPreview { Destination="DEV inventory", DevRecordCount=count, PotentialConflicts=Array.Empty<string>() };
             await RecordCheckAsync(manifest,preview,"Inventory",ct);
             return InvokeResult<ReplicationPreview>.Create(preview);
@@ -635,7 +608,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     SourceTimestamp = batch.SourceTimestamp,
                     LiveRecordCount = provider == null
                         ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
-                        : await provider.CountAsync(collection,Organization(Target),ct)
+                        : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct)
                 };
                 preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : "Local product catalog (signed DEV pull)";
                 if (confirmation == null && recordCheck)
@@ -656,7 +629,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 preview.PreviewToken = null;
                 preview.LiveRecordCount = applied.Failed.Count == 0
                     ? (provider == null ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
-                        : await provider.CountAsync(collection,Organization(Target),ct))
+                        : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct))
                     : (int?)null;
                 manifest.DevRecordCount = preview.DevRecordCount;
                 manifest.LiveRecordCount = preview.LiveRecordCount;
@@ -747,15 +720,19 @@ namespace LagoVista.IoT.Web.Common.Controllers
             if (since.Value > until) return StatusCode(409, "Source clock precedes stored watermark.");
             var provider = registered.SingleOrDefault(p=>p.Handles(collection));
             if (CollectionReplicationController.ProviderScope(collection) && provider == null) return StatusCode(403);
-            if (provider != null && recordIds?.Length > 0) return BadRequest("Provider scope does not accept record IDs.");
             var filter = MongoApplicationDataReplication.Scope(owner,recordIds);
+            var selectedProviderRows = provider != null && recordIds?.Length > 0
+                ? await provider.ReadIdsAsync(collection,org,recordIds,ct) : null;
             var rows = provider == null
                 ? (IReadOnlyList<BsonDocument>)await db.GetCollection<BsonDocument>(collection)
                     .Find(DateDrivenReplication.And(filter,DateDrivenReplication.Window(since.Value,until))).ToListAsync(ct)
-                : await provider.ReadChangesAsync(collection,org,since.Value,until,ct);
+                : selectedProviderRows != null
+                    ? selectedProviderRows.Where(row => DateDrivenReplication.Timestamp(row) >= since.Value &&
+                        DateDrivenReplication.Timestamp(row) < until).ToArray()
+                    : await provider.ReadChangesAsync(collection,org,since.Value,until,ct);
             var total = provider == null
                 ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
-                : await provider.CountAsync(collection,org,ct);
+                : selectedProviderRows?.Count ?? await provider.CountAsync(collection,org,ct);
             var json = new JsonWriterSettings { OutputMode=JsonOutputMode.CanonicalExtendedJson };
             return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=rows.Count, TotalCount=total,
                 SourceTimestamp=until, Records=rows.Select(x=>x.ToJson(json)).ToArray() });

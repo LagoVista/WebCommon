@@ -3,7 +3,6 @@ using LagoVista.CloudStorage.Storage;
 using LagoVista.CloudStorage.Storage.ConnectionSettings;
 using LagoVista.CloudStorage.Storage.StorageProviders;
 using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
-using LagoVista.Core.Attributes;
 using LagoVista.Core.Interfaces;
 using LagoVista.Core.Models;
 using MongoDB.Bson;
@@ -40,7 +39,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             _cache = cache;
             _lists = lists;
             _types = new Lazy<Dictionary<string, Type>>(() => AppDomain.CurrentDomain.GetAssemblies()
-                .SelectMany(Types).Where(t => EligibleType(t) &&
+                .SelectMany(Types).Where(t => typeof(EntityBase).IsAssignableFrom(t) && !t.IsAbstract &&
                     _resolver.Resolve(_settings.DatabaseName, t) == Collection)
                 .GroupBy(t => t.Name, StringComparer.Ordinal).Where(g => g.Count() == 1)
                 .ToDictionary(g => g.Key, g => g.Single(), StringComparer.Ordinal));
@@ -52,19 +51,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
             catch (ReflectionTypeLoadException ex) { return ex.Types.Where(t => t != null); }
         }
 
-        private static bool Sensitive(string name) => System.Text.RegularExpressions.Regex.IsMatch(name,
-            "Credential|Secret|Password|PrivateKey|ApiKey|AccessToken|RefreshToken|SessionToken|SigningKey|ConnectionString|ApiToken",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-
-        public static bool EligibleType(Type type) => typeof(EntityBase).IsAssignableFrom(type) &&
-            !type.IsAbstract && type.IsDefined(typeof(PlatformDefinitionAttribute), true) &&
-            CollectionReplicationController.Eligible(type.Name) && !type.GetProperties().Any(p => Sensitive(p.Name));
-
+        // Scope is a persisted EntityType discriminator, not a CLR or attribute allowlist.
+        // The optional CLR map above is only for cache invalidation.
         public bool Handles(string scope) => scope != null && scope.StartsWith(Prefix, StringComparison.Ordinal) &&
-            _types.Value.ContainsKey(scope.Substring(Prefix.Length));
+            !String.IsNullOrWhiteSpace(scope.Substring(Prefix.Length)) && CollectionReplicationController.Eligible(scope);
 
         private string TypeName(string scope) => Handles(scope) ? scope.Substring(Prefix.Length) :
-            throw new InvalidOperationException("EntityBase scope is not an eligible platform definition.");
+            throw new InvalidOperationException("Invalid EntityBase scope.");
 
         private IMongoCollection<BsonDocument> Documents() =>
             _factory.GetDatabase(_settings.BuildConnectionString(), _settings.DatabaseName).GetCollection<BsonDocument>(Collection);
@@ -76,18 +69,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public async Task<string[]> DiscoverAsync(EntityHeader organization, CancellationToken ct)
         {
             using var types = await Documents().DistinctAsync<string>("EntityType",
-                new BsonDocument("OwnerOrganization.Id", organization.Id).Add("IsDeleted", new BsonDocument("$ne", true)), cancellationToken: ct);
-            return (await types.ToListAsync(ct)).Where(t => t != null && _types.Value.ContainsKey(t))
-                .Select(t => Prefix + t).Distinct(StringComparer.Ordinal).OrderBy(t => t, StringComparer.Ordinal).ToArray();
+                new BsonDocument("OwnerOrganization.Id", organization.Id).Add("_id", new BsonDocument("$type", "string")), cancellationToken: ct);
+            return (await types.ToListAsync(ct)).Where(t => !String.IsNullOrWhiteSpace(t))
+                .Select(t => Prefix + t).Where(Handles).Distinct(StringComparer.Ordinal).OrderBy(t => t, StringComparer.Ordinal).ToArray();
         }
-
-        private static bool ContainsSensitive(BsonValue value) => value.IsBsonDocument
-            ? value.AsBsonDocument.Elements.Any(item=>Sensitive(item.Name) || ContainsSensitive(item.Value))
-            : value.IsBsonArray && value.AsBsonArray.Any(ContainsSensitive);
 
         public static BsonDocument Envelope(BsonDocument row, string organizationId)
         {
-            if (ContainsSensitive(row)) throw new InvalidOperationException("Credential-bearing EntityBase record requires a dedicated policy.");
             return new BsonDocument("_id", row["_id"]).Add("Organization", new BsonDocument("Id", organizationId))
                 .Add("EntityType", row["EntityType"]).Add("Payload", row.DeepClone())
                 .Add("LastUpdatedDate", row.GetValue("LastUpdatedDate", BsonNull.Value));
@@ -125,7 +113,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             {
                 if (row.GetValue("EntityType", BsonNull.Value) != type ||
                     !row.GetValue("Payload", BsonNull.Value).IsBsonDocument ||
-                    ContainsSensitive(row["Payload"]) || row["Payload"]["_id"] != row["_id"] || row["Payload"]["EntityType"] != type ||
+                    row["Payload"]["_id"] != row["_id"] || row["Payload"]["EntityType"] != type ||
                     row["Payload"]["OwnerOrganization"]["Id"] != row["Organization"]["Id"])
                     throw new InvalidOperationException("Invalid EntityBase replication payload.");
             }
@@ -137,7 +125,6 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public static BsonDocument BuildDocument(BsonDocument source, BsonDocument current, EntityHeader organization,
             EntityHeader user, string databaseName, string now)
         {
-            if (ContainsSensitive(source["Payload"])) throw new InvalidOperationException("Credential-bearing EntityBase record.");
             return DateDrivenReplication.Copy(source["Payload"].AsBsonDocument,DateDrivenReplication.Header(organization),DateDrivenReplication.Header(user));
         }
 
@@ -153,7 +140,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
                         .Where(v => v != null && v.IsString).Select(v => v.AsString).Distinct())
                         await _cache.RemoveAsync(("platform-toolbox:v2:" + key + "-" + org).ToLowerInvariant());
             }
-            if (_lists != null) await _lists.InvalidateAsync(org, _types.Value[type]);
+            if (_lists != null && _types.Value.TryGetValue(type, out var entityType))
+                await _lists.InvalidateAsync(org, entityType);
         }
 
         public async Task<ApplicationDataReplicationResult> ApplyAsync(string scope, EntityHeader organization, EntityHeader user,
@@ -183,7 +171,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     (written.UpsertedId != null ? result.Created : result.Updated).Add(id);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception ex) { result.Failed[id] = ex is MongoWriteException ? "EntityBase write rejected; verify ID and destination scope." : ex.Message; }
+                catch (Exception ex) { result.Failed[id] = ex is MongoWriteException ? "EntityBase write rejected; verify ID and destination scope." : ex.GetType().Name; }
             }
             return result;
         }
