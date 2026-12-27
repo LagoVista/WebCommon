@@ -1,5 +1,6 @@
 using LagoVista.CloudStorage.Storage;
 using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
+using LagoVista.Core.Models;
 using LagoVista.IoT.Web.Common.Controllers;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using MongoDB.Bson;
@@ -25,6 +26,19 @@ namespace LagoVista.IoT.Web.Common.Tests
                 .Add("Department", Header(Library))
                 .Add("Nested", new BsonDocument("SomeReference", Header(Image).Add("EntityType", "MediaResource")));
             CollectionAssert.AreEquivalent(new[] { Image, Other }, MediaAttachmentReferences.Ids(root));
+        }
+
+        private sealed class FutureAttachmentFixture
+        {
+            public ImageEntityHeader NewlyAddedBanner { get; set; }
+            public EntityHeader NotMedia { get; set; }
+        }
+
+        [TestMethod]
+        public void NewTypedAttachmentDoesNotRequireAFieldNameRegistration()
+        {
+            var document = new BsonDocument("NewlyAddedBanner", Header(Image)).Add("NotMedia", Header(Other));
+            CollectionAssert.AreEqual(new[] { Image }, MediaAttachmentReferences.Ids(document, typeof(FutureAttachmentFixture)));
         }
 
         [TestMethod]
