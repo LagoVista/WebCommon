@@ -33,12 +33,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             return cursor.Object;
         }
 
-        [TestMethod]
-        public async Task DiscoveryAndSingleCallApprovalUseScopedInventory()
+        private static IMongoDatabase Inventory()
         {
-            var env=new Mock<IWebHostEnvironment>();
-            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
-            var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
             var db=new Mock<IMongoDatabase>(MockBehavior.Strict);
             var rows=new Mock<IMongoCollection<BsonDocument>>();
             db.Setup(x=>x.ListCollectionNamesAsync(It.IsAny<ListCollectionNamesOptions>(),It.IsAny<CancellationToken>()))
@@ -48,7 +44,16 @@ namespace LagoVista.IoT.Web.Common.Tests
             rows.Setup(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()))
                 .Returns(()=>Task.FromResult(Rows(new BsonDocument("_id","fixture"))));
-            var api=new FixtureController(store.Object,env.Object,db.Object);
+            return db.Object;
+        }
+
+        [TestMethod]
+        public async Task DiscoveryAndSingleCallApprovalUseScopedInventory()
+        {
+            var env=new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
+            var api=new FixtureController(store.Object,env.Object,Inventory());
             CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","IntelligenceRegistryRecord"},(await api.CollectionsAsync()).Result);
             foreach(var name in new[]{"InstitutionalGlossaryTerm","CollectionReplicationRun","Unapproved","bad/path"})
             {
@@ -205,7 +210,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             var store = new Mock<IApplicationDataStore>(MockBehavior.Strict);
             var env = new Mock<IWebHostEnvironment>();
             env.SetupGet(x => x.EnvironmentName).Returns("DEV");
-            var controller = new CollectionReplicationController(store.Object, env.Object, null, null, Settings(), null, null);
+            var controller = new FixtureController(store.Object,env.Object,Inventory());
             var item = new CollectionReplicationManifest { CollectionName="RegistryModelRecord", ETag="v1", LastSyncDate=DateTime.UtcNow };
             var date = item.LastSyncDate;
             store.Setup(x => x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(), It.IsAny<CancellationToken>())).ReturnsAsync(item);
