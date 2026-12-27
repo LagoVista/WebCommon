@@ -181,7 +181,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         internal const string ProviderPrefix = "product-catalog:";
         internal static bool ProviderScope(string name) => name?.StartsWith(ProviderPrefix, StringComparison.OrdinalIgnoreCase) == true ||
             name?.StartsWith(EntityBaseReplicationProvider.Prefix, StringComparison.OrdinalIgnoreCase) == true ||
-            name?.StartsWith(EntityBaseReplicationProvider.TrackedPrefix, StringComparison.OrdinalIgnoreCase) == true;
+            name?.StartsWith(EntityBaseReplicationProvider.TrackedPrefix, StringComparison.OrdinalIgnoreCase) == true ||
+            name?.StartsWith("sample-application-data:", StringComparison.OrdinalIgnoreCase) == true;
         private ICollectionReplicationProvider Provider(string scope) => _providers.SingleOrDefault(p=>p.Handles(scope));
         [NonAction]
         public static async Task<int> CountProviderScopeAsync(ICollectionReplicationProvider provider, string scope, EntityHeader organization, string[] ids, CancellationToken ct) =>
@@ -279,10 +280,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
             }
         }
 
-        private async Task<MediaObjectRead> FetchMediaAsync(Uri root, MediaRevisionObject item, bool bytes, CancellationToken ct)
+        private async Task<MediaObjectRead> FetchMediaAsync(Uri root, MediaRevisionObject item, bool bytes, CancellationToken ct, string scope = MediaRevisionReplication.Scope)
         {
             var url=new Uri(root, "/api/collection-replication/media-object/" + Uri.EscapeDataString(item.ResourceId) +
-                "?key=" + Uri.EscapeDataString(item.Key) + "&fingerprintOnly=" + (bytes ? "false" : "true"));
+                "?key=" + Uri.EscapeDataString(item.Key) + "&fingerprintOnly=" + (bytes ? "false" : "true") +
+                (scope==ProducedArtifactReplicationProvider.Scope ? "&scope=" + Uri.EscapeDataString(scope) : ""));
             using var response=await FetchSignedAsync(url,ct);
             if (!response.IsSuccessStatusCode)
             {
@@ -299,6 +301,17 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return new MediaObjectRead { Bytes=data, Fingerprint=new MediaObjectFingerprint {
                 ResourceId=item.ResourceId, Key=item.Key, Size=data.LongLength, Sha256=hashes.SingleOrDefault(),
                 ContentType=response.Content.Headers.ContentType?.MediaType }};
+        }
+
+        [McpEndpoint("replication-sample-index-prepare", FamilyId="sys",
+            Description="Explicit one-time index setup for the local ProducedArtifact sample replication scope. Creates a compound organization, SampleKind and LastUpdatedDate index only. No business-record writes, sync or watermark changes.")]
+        [HttpPost("sample-index-prepare")]
+        public async Task<InvokeResult<string>> PrepareSampleIndexAsync(CancellationToken ct=default)
+        {
+            if (!Local || Provider(ProducedArtifactReplicationProvider.Scope) is not ProducedArtifactReplicationProvider provider)
+                return InvokeResult<string>.FromError("Configured replication organization and sample provider required.");
+            await provider.EnsureIndexAsync(ct);
+            return InvokeResult<string>.Create(ProducedArtifactSampleSelection.IndexName);
         }
 
         [McpEndpoint("replication-tracked-media-inventory", FamilyId="sys", DevOnly=true,
@@ -626,7 +639,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 : await provider.ReadAsync(input.CollectionName, Organization(target), false, ct);
             if (provider != null) await provider.ValidateAsync(input.CollectionName, Organization(target), source, local, ct);
             var preview = await CompareAsync(scope, source, local, ct, target, Owner, provider);
-            preview.Destination = provider == null ? "Local ApplicationData" : provider is EntityBaseReplicationProvider ? "Local EntityBase" : "Local product catalog";
+            preview.Destination = provider == null ? "Local ApplicationData" : provider is EntityBaseReplicationProvider ? "Local EntityBase" : provider is ProducedArtifactReplicationProvider ? "Local ProducedArtifact samples" : "Local product catalog";
             return InvokeResult<ReplicationPreview>.Create(preview);
         }
 
@@ -749,12 +762,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     : await provider.ReadIdsAsync(collection, Organization(Target), incomingIds, ct);
                 if (provider != null) await provider.ValidateAsync(collection, Organization(Target), source, local, ct);
                 MediaTransferPlan mediaPlan=null;
-                if (collection==MediaRevisionReplication.Scope)
+                if (collection==MediaRevisionReplication.Scope || collection==ProducedArtifactReplicationProvider.Scope)
                 {
                     if (_mediaStats==null || _mediaFiles==null ||
-                        !MediaRevisionReplication.MatchesSelection(source,batch.MediaRecords))
-                        return InvokeResult<ReplicationPreview>.FromError("Incomplete tracked media object export; update both hosts.");
-                    mediaPlan=await MediaRevisionReplication.PreviewAsync(batch.MediaRecords,Target,_mediaStats,ct);
+                        !MediaRevisionReplication.MatchesSelection(source,batch.MediaRecords,collection))
+                        return InvokeResult<ReplicationPreview>.FromError("Incomplete immutable object export; update both hosts.");
+                    mediaPlan=await MediaRevisionReplication.PreviewAsync(batch.MediaRecords,Target,_mediaStats,ct,collection);
                     foreach (var missing in batch.MissingTrackedIds ?? Array.Empty<string>())
                         mediaPlan.Summary.Failed[missing]="Tracked MediaResource source record is missing.";
                 }
@@ -771,7 +784,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                             ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
                             : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct)
                 };
-                preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : "Local product catalog (signed DEV pull)";
+                preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : provider is ProducedArtifactReplicationProvider ? "Local ProducedArtifact samples (signed DEV pull)" : "Local product catalog (signed DEV pull)";
                 if (confirmation == null && recordCheck)
                     await RecordCheckAsync(manifest,preview,"Check",ct);
                 preview.ManifestVersion = manifest.ETag;
@@ -785,7 +798,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 // The verified media path copies and verifies required objects before applying metadata.
                 // Failed resources are omitted from the write set and returned as normal sync failures.
                 var applied = mediaPlan!=null
-                    ? await mediaPlan.ApplyAsync(_mediaFiles,(item,bytes,token)=>FetchMediaAsync(root,item,bytes,token),
+                    ? await mediaPlan.ApplyAsync(_mediaFiles,(item,bytes,token)=>FetchMediaAsync(root,item,bytes,token,collection),
                         provider,Organization(Target),UserEntityHeader,source,local,ct)
                     : provider == null
                         ? await DateDrivenReplication.ApplyAsync(collection,db.GetCollection<BsonDocument>(collection),filter,source,
@@ -927,7 +940,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 : selectedProviderRows?.Count ?? await provider.CountAsync(collection,org,ct);
             var json = new JsonWriterSettings { OutputMode=JsonOutputMode.CanonicalExtendedJson };
             return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=rows.Count, TotalCount=total,
-                SourceTimestamp=until, Records=rows.Select(x=>x.ToJson(json)).ToArray() });
+                SourceTimestamp=until, Records=rows.Select(x=>x.ToJson(json)).ToArray(),
+                MediaRecords=collection==ProducedArtifactReplicationProvider.Scope
+                    ? await MediaRevisionReplication.DescribeAsync(rows,owner,mediaStorage,ct,collection) : null });
         }
 
         // Signed peer only: the key is not an authority. Resolve it from the tracked source record
@@ -936,7 +951,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public async Task<IActionResult> MediaObjectAsync(string resourceId,[FromQuery] string key,[FromQuery] bool fingerprintOnly,
             [FromServices] IConfiguration config,[FromServices] IWebHostEnvironment env,
             [FromServices] ISignedRequestPublicKeySetStore keys,[FromServices] IEnumerable<ICollectionReplicationProvider> providers,
-            [FromServices] IS3AdminRepo stats,[FromServices] ICloudFileStorageClient files,CancellationToken ct)
+            [FromServices] IS3AdminRepo stats,[FromServices] ICloudFileStorageClient files,CancellationToken ct,
+            [FromQuery] string scope=MediaRevisionReplication.Scope)
         {
             var section=config.GetSection("DefinitionRelease");
             var owner=section["DevOrganizationId"];
@@ -948,16 +964,21 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     Request.Headers[SignedRequestHeaders.SigningKeyId].ToString(),Request.Headers[SignedRequestHeaders.SignatureAlgorithm].ToString()))
                 return StatusCode(403);
             if (String.IsNullOrWhiteSpace(resourceId) || String.IsNullOrWhiteSpace(key)) return BadRequest();
-            if (providers.SingleOrDefault(p=>p.Handles(MediaRevisionReplication.Scope)) is not EntityBaseReplicationProvider provider)
+            if (scope!=MediaRevisionReplication.Scope && scope!=ProducedArtifactReplicationProvider.Scope)
+                return StatusCode(403);
+            var provider=providers.SingleOrDefault(p=>p.Handles(scope));
+            if (provider==null || (scope==MediaRevisionReplication.Scope && provider is not EntityBaseReplicationProvider) ||
+                (scope==ProducedArtifactReplicationProvider.Scope && provider is not ProducedArtifactReplicationProvider))
                 return StatusCode(403);
             var org=EntityHeader.Create(owner,section["DevOrganizationName"] ?? "Software Logistics");
-            var rows=await provider.ReadIdsAsync(MediaRevisionReplication.Scope,org,new[]{resourceId},ct);
+            var rows=await provider.ReadIdsAsync(scope,org,new[]{resourceId},ct);
             if (rows.Count!=1) return NotFound();
-            var item=MediaRevisionReplication.Resolve(rows[0],key);
+            var item=scope==ProducedArtifactReplicationProvider.Scope
+                ? ProducedArtifactRevisionReplication.Resolve(rows[0],key) : MediaRevisionReplication.Resolve(rows[0],key);
             if (item==null) return NotFound();
             try
             {
-                var read=await MediaRevisionReplication.ReadSourceAsync(item,owner,stats,files,ct);
+                var read=await MediaRevisionReplication.ReadSourceAsync(item,owner,stats,files,ct,scope);
                 if (fingerprintOnly) return Ok(read.Fingerprint);
                 Response.Headers[MediaRevisionReplication.HashHeader]=read.Fingerprint.Sha256;
                 return File(read.Bytes,String.IsNullOrWhiteSpace(read.Fingerprint.ContentType) ? "application/octet-stream" : read.Fingerprint.ContentType);

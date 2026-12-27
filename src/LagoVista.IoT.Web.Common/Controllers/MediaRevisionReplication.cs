@@ -20,6 +20,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string Role { get; set; }
         public string Key { get; set; }
         public long? ExpectedSize { get; set; }
+        public long? ExpectedCharacterCount { get; set; }
         public string ExpectedSha256 { get; set; }
         public string ContentType { get; set; }
         public long? SourceSize { get; set; }
@@ -74,6 +75,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
     public sealed class MediaTransferSummary
     {
         public int SelectedResources { get; set; }
+        public int? CommittedVersions { get; set; }
         public int RequiredObjects { get; set; }
         public long KnownBytes { get; set; }
         public int MissingAtSource { get; set; }
@@ -96,7 +98,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public const string ErrorHeader = "X-Replication-Error";
         public static bool KnownSourceError(string code) =>
             code=="source-missing" || code=="source-read-failed" || code=="source-read-size-mismatch" ||
-            code=="source-revision-size-mismatch" || code=="source-hash-mismatch" || code=="source-error";
+            code=="source-revision-size-mismatch" || code=="source-hash-mismatch" || code=="source-character-count-mismatch" || code=="source-error";
 
         // Older objects may have non-MIME storage metadata. Keep valid content types,
         // otherwise use the committed resource's MIME type (or binary), not an invalid HTTP header.
@@ -107,6 +109,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
             ValidMime(storageType) ?? ValidMime(revisionType) ?? "application/octet-stream";
 
         public static string Bucket(string organizationId) => ("dtresource-" + organizationId).ToLowerInvariant();
+        internal static string BucketFor(string scope, string organizationId) =>
+            scope == ProducedArtifactReplicationProvider.Scope ? ProducedArtifactRevisionReplication.Bucket(organizationId) : Bucket(organizationId);
+
+        internal static MediaRevisionRecord SelectFor(string scope, BsonDocument row) =>
+            scope == ProducedArtifactReplicationProvider.Scope ? ProducedArtifactRevisionReplication.Select(row) : Select(row);
 
         private static string Str(BsonDocument doc, string field)
         {
@@ -234,9 +241,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         // Source export and preview use exact stat calls only. Deduplicate shared keys for this delta.
         public static async Task<MediaRevisionRecord[]> DescribeAsync(IReadOnlyList<BsonDocument> rows, string org,
-            IS3AdminRepo storage, CancellationToken ct)
+            IS3AdminRepo storage, CancellationToken ct, string scope = Scope)
         {
-            var records = rows.Select(Select).ToArray();
+            var records = rows.Select(row => SelectFor(scope, row)).ToArray();
             var stats = new Dictionary<string,S3AdminObjectInfo>(StringComparer.Ordinal);
             var failures = new Dictionary<string,string>(StringComparer.Ordinal);
             foreach (var item in records.SelectMany(x=>x.Objects))
@@ -244,7 +251,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 ct.ThrowIfCancellationRequested();
                 if (!stats.ContainsKey(item.Key) && !failures.ContainsKey(item.Key))
                 {
-                    try { stats[item.Key] = await storage.GetObjectOrNullAsync(Bucket(org),item.Key,ct); }
+                    try { stats[item.Key] = await storage.GetObjectOrNullAsync(BucketFor(scope,org),item.Key,ct); }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (Exception ex) { failures[item.Key] = "Source stat failed: " + ex.GetType().Name; }
                 }
@@ -259,7 +266,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return records;
         }
 
-        public static bool MatchesSelection(IReadOnlyList<BsonDocument> rows, MediaRevisionRecord[] records)
+        public static bool MatchesSelection(IReadOnlyList<BsonDocument> rows, MediaRevisionRecord[] records, string scope = Scope)
         {
             if (records==null || records.Length!=rows.Count ||
                 records.Any(x=>x==null || x.Objects==null || String.IsNullOrWhiteSpace(x.ResourceId)) ||
@@ -267,25 +274,26 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var byId=records.ToDictionary(x=>x.ResourceId,StringComparer.Ordinal);
             foreach (var row in rows)
             {
-                var expected=Select(row);
+                var expected=SelectFor(scope,row);
                 if (!byId.TryGetValue(expected.ResourceId,out var record) || expected.Error!=record.Error ||
                     record.Objects.Count!=expected.Objects.Count || record.Objects.Any(x=>x==null || x.ResourceId!=record.ResourceId)) return false;
                 foreach (var obj in expected.Objects)
                 {
                     if (record.Objects.Count(x=>x.Key==obj.Key && x.RevisionId==obj.RevisionId && x.Role==obj.Role &&
-                        x.ExpectedSize==obj.ExpectedSize && x.ExpectedSha256==obj.ExpectedSha256)==0) return false;
+                        x.ExpectedSize==obj.ExpectedSize && x.ExpectedCharacterCount==obj.ExpectedCharacterCount && x.ExpectedSha256==obj.ExpectedSha256)==0) return false;
                 }
             }
             return true;
         }
 
         public static async Task<MediaObjectRead> ReadSourceAsync(MediaRevisionObject item, string org,
-            IS3AdminRepo stats, ICloudFileStorageClient files, CancellationToken ct)
+            IS3AdminRepo stats, ICloudFileStorageClient files, CancellationToken ct, string scope = Scope)
         {
             ct.ThrowIfCancellationRequested();
-            var stat=await stats.GetObjectOrNullAsync(Bucket(org),item.Key,ct);
+            var bucket = BucketFor(scope,org);
+            var stat=await stats.GetObjectOrNullAsync(bucket,item.Key,ct);
             if (stat==null) throw new MediaSourceVerificationException("source-missing","Source object missing.");
-            var content=await files.ReadExistingFileAsync(Bucket(org),item.Key);
+            var content=await files.ReadExistingFileAsync(bucket,item.Key);
             ct.ThrowIfCancellationRequested();
             if (content==null || !content.Successful || content.Result==null)
                 throw new MediaSourceVerificationException("source-read-failed","Source object could not be read.");
@@ -297,6 +305,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 (item.SourceSize.HasValue && item.SourceSize.Value!=bytes.LongLength))
                 throw new MediaSourceVerificationException("source-revision-size-mismatch",
                     $"Source read length {bytes.LongLength} differs from revision or preview size.");
+            if (item.ExpectedCharacterCount.HasValue && System.Text.Encoding.UTF8.GetString(bytes).Length != item.ExpectedCharacterCount.Value)
+                throw new MediaSourceVerificationException("source-character-count-mismatch","Human content character count differs from committed artifact metadata.");
             var fingerprint=new MediaObjectFingerprint { ResourceId=item.ResourceId,Key=item.Key,Size=bytes.LongLength,
                 Sha256=Digest(bytes),ContentType=NormalizeContentType(stat.ContentType,item.ContentType) };
             if (!Matches(item,fingerprint))
@@ -323,12 +333,14 @@ namespace LagoVista.IoT.Web.Common.Controllers
         }
 
         public static async Task<MediaTransferPlan> PreviewAsync(MediaRevisionRecord[] records, string target,
-            IS3AdminRepo storage, CancellationToken ct)
+            IS3AdminRepo storage, CancellationToken ct, string scope = Scope)
         {
-            var plan=new MediaTransferPlan(records,target);
+            var plan=new MediaTransferPlan(records,target,scope);
             var summary=plan.Summary;
             var objects=records.SelectMany(r=>r.Objects).GroupBy(x=>x.Key,StringComparer.Ordinal).ToArray();
             summary.RequiredObjects=objects.Length;
+            if (scope == ProducedArtifactReplicationProvider.Scope)
+                summary.CommittedVersions=records.SelectMany(r=>r.Objects).Select(x=>(x.ResourceId,x.RevisionId)).Distinct().Count();
             summary.KnownBytes=objects.Sum(g=>g.FirstOrDefault(x=>x.SourceSize.HasValue)?.SourceSize ?? 0);
             foreach (var record in records)
                 if (record.Error!=null) summary.Failed[record.ResourceId]=record.Error;
@@ -346,7 +358,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 if (valid.Length==0) continue;
                 try
                 {
-                    var stat=await storage.GetObjectOrNullAsync(Bucket(target),first.Key,ct);
+                    var stat=await storage.GetObjectOrNullAsync(BucketFor(scope,target),first.Key,ct);
                     plan.TargetObjects[first.Key]=stat;
                     if (stat==null) summary.MissingAtDestination++;
                     else if (valid.Any(x=>x.SourceSize!=stat.SizeBytes))
@@ -377,13 +389,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
     {
         private readonly MediaRevisionRecord[] _records;
         private readonly string _target;
+        private readonly string _scope;
         internal Dictionary<string,S3AdminObjectInfo> TargetObjects { get; } = new Dictionary<string,S3AdminObjectInfo>(StringComparer.Ordinal);
         public MediaTransferSummary Summary { get; }
 
-        internal MediaTransferPlan(MediaRevisionRecord[] records,string target)
+        internal MediaTransferPlan(MediaRevisionRecord[] records,string target,string scope=MediaRevisionReplication.Scope)
         {
             _records=records;
             _target=target;
+            _scope=scope;
             Summary=new MediaTransferSummary { SelectedResources=records.Length };
         }
 
@@ -395,7 +409,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             var verified=new Dictionary<string,MediaObjectFingerprint>(StringComparer.Ordinal);
             var conflicts=new HashSet<string>(StringComparer.Ordinal);
-            var bucket=MediaRevisionReplication.Bucket(_target);
+            var bucket=MediaRevisionReplication.BucketFor(_scope,_target);
             foreach (var record in _records)
             {
                 if (Summary.Failed.ContainsKey(record.ResourceId)) continue;
@@ -472,8 +486,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var ids=ready.Select(x=>x["_id"].AsString).ToHashSet(StringComparer.Ordinal);
             var local=destination.Where(x=>ids.Contains(x["_id"].AsString)).ToArray();
             var result=ready.Length==0 ? new ApplicationDataReplicationResult() :
-                await provider.ApplyAsync(MediaRevisionReplication.Scope,organization,user,ready,local,
-                    DateDrivenReplication.Plan(MediaRevisionReplication.Scope,ready,local),ct);
+                await provider.ApplyAsync(_scope,organization,user,ready,local,
+                    DateDrivenReplication.Plan(_scope,ready,local),ct);
             foreach (var failure in Summary.Failed) result.Failed[failure.Key]=failure.Value;
             return result;
         }

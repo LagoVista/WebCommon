@@ -38,6 +38,7 @@ namespace LagoVista.IoT.Web.Common
             // Shared storage provider registration remains in WebCommon.
             services.AddTransient<IStorageRetentionPolicyStore, StorageRetentionPolicyStore>();
             services.AddScoped<Controllers.ICollectionReplicationProvider, Controllers.EntityBaseReplicationProvider>();
+            services.AddScoped<Controllers.ICollectionReplicationProvider, Controllers.ProducedArtifactReplicationProvider>();
             services.AddD3MDefinitions(D3MTypeRegistrationCatalog.Configure);
             services.AddPostgresMetricsStore();
             services.AddScoped<IPostgresAdminRepo, PostgresAdminRepo>();
