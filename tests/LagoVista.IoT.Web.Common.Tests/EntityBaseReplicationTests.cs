@@ -89,6 +89,28 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
+        public void ConnectionProviderExportAndReplicationKeepCredentialsLocal()
+        {
+            var row = Row(Dev, true).Add("SecretId", "source-secret-id").Add("IsConfigured", true);
+            row["EntityType"] = "ConnectionProvider";
+            var envelope = EntityBaseReplicationProvider.Envelope(row, Dev);
+            Assert.AreEqual(BsonNull.Value, envelope["Payload"]["SecretId"]);
+            Assert.IsFalse(envelope["Payload"]["IsConfigured"].AsBoolean);
+            Assert.AreEqual("source-secret-id", row["SecretId"].AsString);
+            var initial = EntityBaseReplicationProvider.BuildDocument(envelope, null, Owner, User, "test", null);
+            Assert.AreEqual(BsonNull.Value, initial["SecretId"]);
+            Assert.IsFalse(initial["IsConfigured"].AsBoolean);
+            Assert.AreEqual(Id, initial["_id"].AsString);
+            Assert.AreEqual(row["Key"], initial["Key"]);
+            var existing = (BsonDocument)initial.DeepClone();
+            existing["SecretId"] = "destination-secret-id";
+            existing["IsConfigured"] = true;
+            var repeat = EntityBaseReplicationProvider.BuildDocument(envelope, existing, Owner, User, "test", null);
+            Assert.AreEqual("destination-secret-id", repeat["SecretId"].AsString);
+            Assert.IsTrue(repeat["IsConfigured"].AsBoolean);
+        }
+
+        [TestMethod]
         public async Task CompleteServerToServerPayloadPreservesNamedFieldsWithoutHeuristics()
         {
             const string type = "UnregisteredType";

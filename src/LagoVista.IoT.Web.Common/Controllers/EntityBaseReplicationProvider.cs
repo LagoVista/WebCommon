@@ -23,6 +23,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public const string Prefix = "entity-base:";
         public const string TrackedPrefix = "tracked-entity-base:";
         private const string Collection = DocumentCollectionNameResolver.EntitiesCollectionName;
+        private const string ConnectionProviderType = "ConnectionProvider";
         private readonly IMongoDocumentStorageConnectionSettings _settings;
         private readonly IMongoStorageClientFactory _factory;
         private readonly IDocumentCollectionNameResolver _resolver;
@@ -67,7 +68,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private IMongoCollection<BsonDocument> Documents(string scope = null)
         {
             var collection = Collection;
-            if (IsTracked(scope))
+            if (scope != null && String.Equals(TypeName(scope), ConnectionProviderType, StringComparison.Ordinal))
+                collection = ConnectionProviderType;
+            else if (IsTracked(scope))
             {
                 var type = TypeName(scope);
                 // MediaResource and MediaLibrary have an explicit shared physical collection.
@@ -121,6 +124,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
             using var types = await Documents().DistinctAsync<string>("EntityType",
                 new BsonDocument("OwnerOrganization.Id", organization.Id).Add("_id", new BsonDocument("$type", "string")), cancellationToken: ct);
             var direct = (await types.ToListAsync(ct)).Where(t => !String.IsNullOrWhiteSpace(t)).Select(t => Prefix + t);
+            if (await Documents(Prefix + ConnectionProviderType).CountDocumentsAsync(
+                ScopeFilter(ConnectionProviderType, organization.Id), cancellationToken: ct) > 0)
+                direct = direct.Concat(new[] { Prefix + ConnectionProviderType });
             var tracked = _tracking == null ? Array.Empty<string>() :
                 await _tracking.DiscoverAsync(organization.Id, TrackedReplicationEntities.EntityBase, ct);
             return direct.Concat(tracked.Select(t => TrackedPrefix + t)).Where(Handles)
@@ -129,8 +135,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public static BsonDocument Envelope(BsonDocument row, string organizationId)
         {
+            var payload = (BsonDocument)row.DeepClone();
+            // The CP credential reference and flag are local even on export/preview.
+            if (row["EntityType"] == ConnectionProviderType)
+            {
+                payload["SecretId"] = BsonNull.Value;
+                payload["IsConfigured"] = false;
+            }
             return new BsonDocument("_id", row["_id"]).Add("Organization", new BsonDocument("Id", organizationId))
-                .Add("EntityType", row["EntityType"]).Add("Payload", row.DeepClone())
+                .Add("EntityType", row["EntityType"]).Add("Payload", payload)
                 .Add("LastUpdatedDate", row.GetValue("LastUpdatedDate", BsonNull.Value));
         }
 
@@ -186,7 +199,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public static BsonDocument BuildDocument(BsonDocument source, BsonDocument current, EntityHeader organization,
             EntityHeader user, string databaseName, string now)
         {
-            return DateDrivenReplication.Copy(source["Payload"].AsBsonDocument,DateDrivenReplication.Header(organization),DateDrivenReplication.Header(user));
+            var copy = DateDrivenReplication.Copy(source["Payload"].AsBsonDocument,DateDrivenReplication.Header(organization),DateDrivenReplication.Header(user));
+            if (copy["EntityType"] == ConnectionProviderType)
+            {
+                copy["SecretId"] = current?.GetValue("SecretId", BsonNull.Value) ?? BsonNull.Value;
+                copy["IsConfigured"] = current?.GetValue("IsConfigured", BsonBoolean.False) ?? BsonBoolean.False;
+            }
+            return copy;
         }
 
         private async Task InvalidateAsync(string type, string org, string id, BsonDocument old, BsonDocument updated)
@@ -227,9 +246,26 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     existing.TryGetValue(id,out var previous);
                     var current = previous == null ? null : previous["Payload"].AsBsonDocument;
                     var replacement = BuildDocument(byId[id],current,organization,user,_settings.DatabaseName,null);
-                    var written = await collection.ReplaceOneAsync(filter,replacement,new ReplaceOptions { IsUpsert=true },ct);
+                    bool created;
+                    if (type == ConnectionProviderType)
+                    {
+                        // Atomic field update: never overwrite local credentials, including a concurrent rotation.
+                        var fields = (BsonDocument)replacement.DeepClone();
+                        fields.Remove("_id");
+                        fields.Remove("SecretId");
+                        fields.Remove("IsConfigured");
+                        var update = new BsonDocument("$set", fields).Add("$setOnInsert",
+                            new BsonDocument("SecretId", BsonNull.Value).Add("IsConfigured", false));
+                        var written = await collection.UpdateOneAsync(filter, update, new UpdateOptions { IsUpsert = true }, ct);
+                        created = written.UpsertedId != null;
+                    }
+                    else
+                    {
+                        var written = await collection.ReplaceOneAsync(filter,replacement,new ReplaceOptions { IsUpsert=true },ct);
+                        created = written.UpsertedId != null;
+                    }
                     await InvalidateAsync(type,organization.Id,id,current,replacement);
-                    (written.UpsertedId != null ? result.Created : result.Updated).Add(id);
+                    (created ? result.Created : result.Updated).Add(id);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) { result.Failed[id] = ex is MongoWriteException ? "EntityBase write rejected; verify ID and destination scope." : ex.GetType().Name; }
