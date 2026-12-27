@@ -167,7 +167,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         internal static bool ProviderScope(string name) => name?.StartsWith(ProviderPrefix, StringComparison.OrdinalIgnoreCase) == true ||
             name?.StartsWith(EntityBaseReplicationProvider.Prefix, StringComparison.OrdinalIgnoreCase) == true;
         private ICollectionReplicationProvider Provider(string scope) => _providers.SingleOrDefault(p=>p.Handles(scope));
-        internal static async Task<int> CountProviderScopeAsync(ICollectionReplicationProvider provider, string scope, EntityHeader organization, string[] ids, CancellationToken ct) =>
+        [NonAction]
+        public static async Task<int> CountProviderScopeAsync(ICollectionReplicationProvider provider, string scope, EntityHeader organization, string[] ids, CancellationToken ct) =>
             ids?.Length > 0 ? (await provider.ReadIdsAsync(scope, organization, ids, ct)).Count :
                 await provider.CountAsync(scope, organization, ct);
         private bool Supported(string scope) => Eligible(scope) && (!ProviderScope(scope) || Provider(scope) != null);
