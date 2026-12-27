@@ -6,6 +6,9 @@ using JsonConvert = Newtonsoft.Json.JsonConvert;
 using LagoVista.CloudStorage.Storage;
 using LagoVista.CloudStorage.Storage.ConnectionSettings;
 using LagoVista.CloudStorage.Storage.StorageProviders.Mongo;
+using LagoVista.CloudStorage.Interfaces;
+using LagoVista.CloudStorage.Storage.StorageProviders.File;
+using MongoDB.Bson.Serialization;
 using LagoVista.Core;
 using LagoVista.Core.Models;
 using LagoVista.Core.Validation;
@@ -118,6 +121,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public ApplicationDataReplicationResult Comparison { get; set; }
         public string[] PotentialConflicts { get; set; }
         public string[] MissingTrackedIds { get; set; }
+        public MediaTransferSummary MediaTransfer { get; set; }
     }
 
     public sealed class RegistrySyncRun
@@ -133,6 +137,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string[] Updated { get; set; }
         public string[] DestinationOnly { get; set; }
         public Dictionary<string,string> Failed { get; set; }
+        public MediaTransferSummary MediaTransfer { get; set; }
 
         public static RegistrySyncRun FromJournal(BsonDocument row)
         {
@@ -146,7 +151,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 PotentialConflicts = Ids("PotentialConflicts"),
                 Created = Ids("Created"), Updated = Ids("Updated"), DestinationOnly = Ids("DestinationOnly"),
                 Unchanged = row["Unchanged"].AsInt32,
-                Failed = row["Failed"].AsBsonArray.ToDictionary(x=>x["Id"].AsString,x=>x["Reason"].AsString)
+                Failed = row["Failed"].AsBsonArray.ToDictionary(x=>x["Id"].AsString,x=>x["Reason"].AsString),
+                MediaTransfer = row.GetValue("MediaTransfer", BsonNull.Value).IsBsonDocument
+                    ? BsonSerializer.Deserialize<MediaTransferSummary>(row["MediaTransfer"].AsBsonDocument) : null
             };
         }
     }
@@ -244,6 +251,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
             if (since.HasValue)
                 url = new Uri(url.AbsoluteUri + "?since=" + Uri.EscapeDataString(since.Value.ToString("O")) +
                     String.Concat((ids ?? Array.Empty<string>()).Select(id => "&recordIds=" + Uri.EscapeDataString(id))));
+            return await FetchSignedAsync(url,ct);
+        }
+
+        private async Task<HttpResponseMessage> FetchSignedAsync(Uri url,CancellationToken ct)
+        {
             var path = SignedExportPathAndQuery(url);
             var headers = new SignedRequestHeaderBuilder().BuildHeaders(
                 new SignedRequestHeaderBuildContext
@@ -265,6 +277,43 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
                 return await Client.SendAsync(request,ct);
             }
+        }
+
+        private async Task<MediaObjectRead> FetchMediaAsync(Uri root, MediaRevisionObject item, bool bytes, CancellationToken ct)
+        {
+            var url=new Uri(root, "/api/collection-replication/media-object/" + Uri.EscapeDataString(item.ResourceId) +
+                "?key=" + Uri.EscapeDataString(item.Key) + "&fingerprintOnly=" + (bytes ? "false" : "true"));
+            using var response=await FetchSignedAsync(url,ct);
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException("Signed source object access failed: HTTP " + (int)response.StatusCode + ".");
+            if (!bytes)
+                return new MediaObjectRead { Fingerprint=JsonConvert.DeserializeObject<MediaObjectFingerprint>(await response.Content.ReadAsStringAsync(ct)) };
+            var data=await response.Content.ReadAsByteArrayAsync(ct);
+            if (!response.Headers.TryGetValues(MediaRevisionReplication.HashHeader,out var hashes))
+                throw new InvalidOperationException("Source did not return a content fingerprint.");
+            return new MediaObjectRead { Bytes=data, Fingerprint=new MediaObjectFingerprint {
+                ResourceId=item.ResourceId, Key=item.Key, Size=data.LongLength, Sha256=hashes.SingleOrDefault(),
+                ContentType=response.Content.Headers.ContentType?.MediaType }};
+        }
+
+        [McpEndpoint("replication-tracked-media-inventory", FamilyId="sys", DevOnly=true,
+            Description="Read-only DEV inventory of committed objects referenced by tracked MediaResources. Reports counts, exact object sizes and missing source references; no bytes, bucket scans or writes.")]
+        [HttpGet("tracked-media-inventory")]
+        public async Task<InvokeResult<MediaTransferSummary>> TrackedMediaInventoryAsync(CancellationToken ct = default)
+        {
+            if (!Allowed(MediaRevisionReplication.Scope) || _tracking?.IsSource(Owner)!=true ||
+                _mediaStats==null || Provider(MediaRevisionReplication.Scope) is not EntityBaseReplicationProvider provider)
+                return InvokeResult<MediaTransferSummary>.FromError("Configured DEV tracked media source required.");
+            var org=Organization(Owner);
+            var candidates=await provider.TrackedInventoryAsync(MediaRevisionReplication.Scope,org,ct:ct);
+            var rows=await provider.ReadTrackedRowsAsync(MediaRevisionReplication.Scope,org,candidates,ct);
+            var described=await MediaRevisionReplication.DescribeAsync(rows,Owner,_mediaStats,ct);
+            var result=MediaRevisionReplication.SourceSummary(described);
+            result.SelectedResources=candidates.Count;
+            var present=rows.Select(x=>x["_id"].AsString).ToHashSet(StringComparer.Ordinal);
+            foreach (var missing in candidates.Select(x=>x["RecordId"].AsString).Where(id=>!present.Contains(id)))
+                result.Failed[missing]="Tracked MediaResource record is missing.";
+            return InvokeResult<MediaTransferSummary>.Create(result);
         }
 
         [McpEndpoint("replication-collections", FamilyId="sys", Description="Discover eligible DEV ApplicationData collection names for manifest approval. No record data or writes.")]
@@ -291,16 +340,21 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private readonly ISignedServiceHttpClientSettings signing;
         private readonly ICollectionReplicationProvider[] _providers;
         private readonly TrackedReplicationEntities _tracking;
+        private readonly IS3AdminRepo _mediaStats;
+        private readonly ICloudFileStorageClient _mediaFiles;
         public CollectionReplicationController(IApplicationDataStore store, IWebHostEnvironment environment,
             IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory, IConfiguration config,
             Microsoft.AspNetCore.Identity.UserManager<global::LagoVista.UserAdmin.Models.Users.AppUser> users,
             global::LagoVista.IoT.Logging.Loggers.IAdminLogger logger, ISignedServiceHttpClientSettings signing = null,
-            IEnumerable<ICollectionReplicationProvider> providers = null, TrackedReplicationEntities tracking = null)
+            IEnumerable<ICollectionReplicationProvider> providers = null, TrackedReplicationEntities tracking = null,
+            IS3AdminRepo mediaStats = null, ICloudFileStorageClient mediaFiles = null)
             : base(users, logger)
         {
             this.signing = signing;
             _providers = providers?.ToArray() ?? Array.Empty<ICollectionReplicationProvider>();
             _tracking = tracking;
+            _mediaStats = mediaStats;
+            _mediaFiles = mediaFiles;
             _config = config;
             _store = store;
             _environment = environment;
@@ -609,7 +663,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 .Add("DestinationOnly",new BsonArray(comparison?.DestinationOnly ?? new List<string>()))
                 .Add("PotentialConflicts",new BsonArray(preview.PotentialConflicts ?? Array.Empty<string>()))
                 .Add("Failed",new BsonArray((comparison?.Failed ?? new Dictionary<string,string>())
-                    .Select(x=>new BsonDocument("Id",x.Key).Add("Reason",x.Value)))),
+                    .Select(x=>new BsonDocument("Id",x.Key).Add("Reason",x.Value))))
+                .Add("MediaTransfer",preview.MediaTransfer==null ? (BsonValue)BsonNull.Value : preview.MediaTransfer.ToBsonDocument()),
                 cancellationToken:ct);
             await journal.DeleteManyAsync(new BsonDocument("Organization.Id",Target).Add("CollectionName",manifest.CollectionName)
                 .Add("StartedUtc",new BsonDocument("$lt",started.AddMonths(-6))),ct);
@@ -658,12 +713,23 @@ namespace LagoVista.IoT.Web.Common.Controllers
                         .Project<BsonDocument>(new BsonDocument("_id",1)).ToListAsync(ct)
                     : await provider.ReadIdsAsync(collection, Organization(Target), incomingIds, ct);
                 if (provider != null) await provider.ValidateAsync(collection, Organization(Target), source, local, ct);
+                MediaTransferPlan mediaPlan=null;
+                if (collection==MediaRevisionReplication.Scope)
+                {
+                    if (_mediaStats==null || _mediaFiles==null ||
+                        !MediaRevisionReplication.MatchesSelection(source,batch.MediaRecords))
+                        return InvokeResult<ReplicationPreview>.FromError("Incomplete tracked media object export; update both hosts.");
+                    mediaPlan=await MediaRevisionReplication.PreviewAsync(batch.MediaRecords,Target,_mediaStats,ct);
+                    foreach (var missing in batch.MissingTrackedIds ?? Array.Empty<string>())
+                        mediaPlan.Summary.Failed[missing]="Tracked MediaResource source record is missing.";
+                }
                 var preview = new ReplicationPreview {
                     Comparison = DateDrivenReplication.Plan(collection,source,local),
                     PotentialConflicts = Array.Empty<string>(),
                     DevRecordCount = batch.TotalCount,
                     SourceTimestamp = batch.SourceTimestamp,
                     MissingTrackedIds = batch.MissingTrackedIds,
+                    MediaTransfer = mediaPlan?.Summary,
                     LiveRecordCount = provider is EntityBaseReplicationProvider trackedProvider && EntityBaseReplicationProvider.IsTracked(collection)
                         ? await trackedProvider.CountIdsAsync(collection, Organization(Target), batch.ScopedRecordIds, ct)
                         : provider == null
@@ -681,10 +747,18 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var started = DateTime.UtcNow;
                 manifest.LastSyncAttemptDate = started;
                 await _store.UpdateAsync(manifest,ct);
-                var applied = provider == null
-                    ? await DateDrivenReplication.ApplyAsync(collection,db.GetCollection<BsonDocument>(collection),filter,source,
-                        DateDrivenReplication.Header(Organization(Target)),DateDrivenReplication.Header(UserEntityHeader),ct)
-                    : await provider.ApplyAsync(collection, Organization(Target), UserEntityHeader, source, local, preview.Comparison, ct);
+                // The verified media path copies and verifies required objects before applying metadata.
+                // Failed resources are omitted from the write set and returned as normal sync failures.
+                var applied = mediaPlan!=null
+                    ? await mediaPlan.ApplyAsync(_mediaFiles,(item,bytes,token)=>FetchMediaAsync(root,item,bytes,token),
+                        provider,Organization(Target),UserEntityHeader,source,local,ct)
+                    : provider == null
+                        ? await DateDrivenReplication.ApplyAsync(collection,db.GetCollection<BsonDocument>(collection),filter,source,
+                            DateDrivenReplication.Header(Organization(Target)),DateDrivenReplication.Header(UserEntityHeader),ct)
+                        : await provider.ApplyAsync(collection, Organization(Target), UserEntityHeader, source, local, preview.Comparison, ct);
+                if (EntityBaseReplicationProvider.IsTracked(collection))
+                    foreach (var missing in batch.MissingTrackedIds ?? Array.Empty<string>())
+                        applied.Failed[missing]="Tracked source record is missing.";
                 preview.Comparison = applied;
                 preview.PreviewToken = null;
                 preview.LiveRecordCount = applied.Failed.Count == 0
@@ -747,6 +821,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public DateTimeOffset? SourceTimestamp { get; set; }
         public string[] Records { get; set; }
         public string[] ScopedRecordIds { get; set; }
+        public MediaRevisionRecord[] MediaRecords { get; set; }
         public string[] MissingTrackedIds { get; set; }
     }
 
@@ -757,7 +832,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public async Task<IActionResult> ExportAsync(string collection, [FromServices] IConfiguration config,
             [FromServices] IWebHostEnvironment env, [FromServices] ISignedRequestPublicKeySetStore keys,
             [FromServices] IMongoStorageClientFactory factory, [FromServices] IApplicationDataStorageSettings settings,
-            [FromServices] IEnumerable<ICollectionReplicationProvider> providers, CancellationToken ct,
+            [FromServices] IEnumerable<ICollectionReplicationProvider> providers, [FromServices] IS3AdminRepo mediaStorage, CancellationToken ct,
             [FromQuery] DateTimeOffset? since = null, [FromQuery] string[] recordIds = null)
         {
             var section = config.GetSection("DefinitionRelease");
@@ -798,6 +873,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var settingsJson = new JsonWriterSettings { OutputMode = JsonOutputMode.CanonicalExtendedJson };
                 return Ok(new ReplicationBatch { Collection = collection, Owner = owner, Count = selected.Count,
                     TotalCount = scopeIds.Length, ScopedRecordIds = scopeIds, MissingTrackedIds = missing,
+                    MediaRecords = collection==MediaRevisionReplication.Scope
+                        ? await MediaRevisionReplication.DescribeAsync(selected,owner,mediaStorage,ct) : null,
                     SourceTimestamp = until, Records = selected.Select(row => row.ToJson(settingsJson)).ToArray() });
             }
             var filter = MongoApplicationDataReplication.Scope(owner,recordIds);
@@ -816,6 +893,42 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var json = new JsonWriterSettings { OutputMode=JsonOutputMode.CanonicalExtendedJson };
             return Ok(new ReplicationBatch { Collection=collection, Owner=owner, Count=rows.Count, TotalCount=total,
                 SourceTimestamp=until, Records=rows.Select(x=>x.ToJson(json)).ToArray() });
+        }
+
+        // Signed peer only: the key is not an authority. Resolve it from the tracked source record
+        // and its committed revision metadata before touching the fixed organization's bucket.
+        [HttpGet("api/collection-replication/media-object/{resourceId}")]
+        public async Task<IActionResult> MediaObjectAsync(string resourceId,[FromQuery] string key,[FromQuery] bool fingerprintOnly,
+            [FromServices] IConfiguration config,[FromServices] IWebHostEnvironment env,
+            [FromServices] ISignedRequestPublicKeySetStore keys,[FromServices] IEnumerable<ICollectionReplicationProvider> providers,
+            [FromServices] IS3AdminRepo stats,[FromServices] ICloudFileStorageClient files,CancellationToken ct)
+        {
+            var section=config.GetSection("DefinitionRelease");
+            var owner=section["DevOrganizationId"];
+            if (!(String.Equals(env.EnvironmentName,"DEV",StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(env.EnvironmentName,"Development",StringComparison.OrdinalIgnoreCase)) ||
+                !String.Equals(section["Mode"],"Exporter",StringComparison.OrdinalIgnoreCase) ||
+                !Guid.TryParseExact(owner,"N",out var orgId) || orgId==Guid.Empty ||
+                !Authorized(keys,section,Request.Headers[SignedRequestHeaders.AppKey].ToString(),
+                    Request.Headers[SignedRequestHeaders.SigningKeyId].ToString(),Request.Headers[SignedRequestHeaders.SignatureAlgorithm].ToString()))
+                return StatusCode(403);
+            if (String.IsNullOrWhiteSpace(resourceId) || String.IsNullOrWhiteSpace(key)) return BadRequest();
+            if (providers.SingleOrDefault(p=>p.Handles(MediaRevisionReplication.Scope)) is not EntityBaseReplicationProvider provider)
+                return StatusCode(403);
+            var org=EntityHeader.Create(owner,section["DevOrganizationName"] ?? "Software Logistics");
+            var rows=await provider.ReadIdsAsync(MediaRevisionReplication.Scope,org,new[]{resourceId},ct);
+            if (rows.Count!=1) return NotFound();
+            var item=MediaRevisionReplication.Resolve(rows[0],key);
+            if (item==null) return NotFound();
+            try
+            {
+                var read=await MediaRevisionReplication.ReadSourceAsync(item,owner,stats,files,ct);
+                if (fingerprintOnly) return Ok(read.Fingerprint);
+                Response.Headers[MediaRevisionReplication.HashHeader]=read.Fingerprint.Sha256;
+                return File(read.Bytes,String.IsNullOrWhiteSpace(read.Fingerprint.ContentType) ? "application/octet-stream" : read.Fingerprint.ContentType);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception) { return StatusCode(409,"Source media object is missing or failed verification."); }
         }
 
         private static bool Authorized(ISignedRequestPublicKeySetStore keys,IConfiguration section,string appKey,string signingKeyId,string algorithm)
