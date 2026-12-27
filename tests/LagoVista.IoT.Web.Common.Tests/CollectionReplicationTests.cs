@@ -16,6 +16,22 @@ namespace LagoVista.IoT.Web.Common.Tests
     public class CollectionReplicationTests
     {
         [TestMethod]
+        public void RegistryHistoryReportsChangesAndFailuresSeparately()
+        {
+            var date = new DateTime(2026,12,27,9,57,11,DateTimeKind.Utc);
+            var row = new BsonDocument("StartedUtc",date).Add("Created",new BsonArray{"a"})
+                .Add("Updated",new BsonArray{"b"}).Add("DestinationOnly",new BsonArray{"c"})
+                .Add("Unchanged",22).Add("Failed",new BsonArray{new BsonDocument("Id","d").Add("Reason","conflict")});
+            var run = RegistrySyncRun.FromJournal(row);
+            Assert.AreEqual(date,run.StartedUtc);
+            Assert.AreEqual("a",run.Created[0]);
+            Assert.AreEqual("b",run.Updated[0]);
+            Assert.AreEqual("c",run.DestinationOnly[0]);
+            Assert.AreEqual(22,run.Unchanged);
+            Assert.AreEqual("conflict",run.Failed["d"]);
+        }
+
+        [TestMethod]
         public async Task ManualSyncRequiresCoordinatorAndConfirmation()
         {
             var env = new Mock<IWebHostEnvironment>();

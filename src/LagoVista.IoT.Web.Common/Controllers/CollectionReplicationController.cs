@@ -83,6 +83,33 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string[] PotentialConflicts { get; set; }
     }
 
+    public sealed class RegistrySyncRun
+    {
+        public DateTime StartedUtc { get; set; }
+        public int Unchanged { get; set; }
+        public string[] Created { get; set; }
+        public string[] Updated { get; set; }
+        public string[] DestinationOnly { get; set; }
+        public Dictionary<string,string> Failed { get; set; }
+
+        public static RegistrySyncRun FromJournal(BsonDocument row)
+        {
+            string[] Ids(string key) => row[key].AsBsonArray.Select(x=>x.AsString).ToArray();
+            return new RegistrySyncRun {
+                StartedUtc = row["StartedUtc"].AsBsonDateTime.ToUniversalTime(),
+                Created = Ids("Created"), Updated = Ids("Updated"), DestinationOnly = Ids("DestinationOnly"),
+                Unchanged = row["Unchanged"].AsInt32,
+                Failed = row["Failed"].AsBsonArray.ToDictionary(x=>x["Id"].AsString,x=>x["Reason"].AsString)
+            };
+        }
+    }
+
+    public sealed class RegistrySyncHistory
+    {
+        public RegistrySyncRun[] Runs { get; set; }
+        public Dictionary<string,string> Names { get; set; } = new Dictionary<string,string>();
+    }
+
     [Authorize, SystemAdmin, ApiController]
     [Route("api/sysadmin/collection-replication")]
     public sealed class CollectionReplicationController : LagoVistaBaseController
@@ -124,6 +151,31 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private bool Allowed(string collection) => Dev && Valid(Owner) && collection != null && Approved.ContainsKey(collection);
         private Task<CollectionReplicationManifest> Load(string collection, CancellationToken ct) =>
             _store.GetAsync<CollectionReplicationManifest>(new StorageKey(Approved[collection], Target), ct);
+
+        [HttpGet("history/RegistryModelRecord")]
+        public async Task<InvokeResult<RegistrySyncHistory>> HistoryAsync(CancellationToken ct = default)
+        {
+            if (!Local) return InvokeResult<RegistrySyncHistory>.FromError("Configure the local organization and role.");
+            const string registry = "RegistryModelRecord";
+            var db = Database();
+            var rows = await db.GetCollection<BsonDocument>("CollectionReplicationRun")
+                .Find(new BsonDocument("Organization.Id",Target).Add("CollectionName",registry))
+                .Sort(new BsonDocument("StartedUtc",-1)).Limit(20).ToListAsync(ct);
+            var history = new RegistrySyncHistory { Runs = rows.Select(RegistrySyncRun.FromJournal).ToArray() };
+            var ids = history.Runs.SelectMany(r=>r.Created.Concat(r.Updated).Concat(r.DestinationOnly).Concat(r.Failed.Keys))
+                .Distinct().ToArray();
+            if (ids.Length > 0)
+            {
+                var models = await db.GetCollection<BsonDocument>(registry)
+                    .Find(new BsonDocument("Organization.Id",Target).Add("_id",new BsonDocument("$in",new BsonArray(ids))))
+                    .Project<BsonDocument>(new BsonDocument("_id",1).Add("Definition.Name",1)).ToListAsync(ct);
+                foreach (var model in models)
+                    if (model.TryGetValue("Definition",out var def) && def.IsBsonDocument &&
+                        def.AsBsonDocument.TryGetValue("Name",out var name) && name.IsString)
+                        history.Names[model["_id"].AsString] = name.AsString;
+            }
+            return InvokeResult<RegistrySyncHistory>.Create(history);
+        }
 
         [McpEndpoint("replication-manifest-list", FamilyId="sys", Description="List saved local ApplicationData manifests and sync status.")]
         [HttpGet("manifests")]
