@@ -190,6 +190,28 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
+        public void SignedExportPathMatchesHttpRequestForProductScopesAndOrdinaryCollections()
+        {
+            const string path = "/api/collection-replication/export/";
+            var root = new Uri("https://dev.example.invalid");
+            const string scope = "product-catalog:2547F4E516F44F95BBE9D16194216B5E:aba07024-bed3-4874-888a-c3b62b4e0143";
+            var productUri = new Uri(root,path+Uri.EscapeDataString(scope));
+            // The old signer used the raw escaped URI, while ASP.NET exposes the colon.
+            Assert.AreNotEqual(path+scope,productUri.PathAndQuery);
+            Assert.AreEqual(path+scope,CollectionReplicationController.SignedExportPathAndQuery(productUri));
+            foreach(var collection in new[]{"RegistryModelRecord","IntelligenceRegistryRecord","2027 Rates","Café","Rate%20Name",scope})
+            {
+                var uri = new Uri(root,path+Uri.EscapeDataString(collection));
+                var request = new Microsoft.AspNetCore.Http.DefaultHttpContext().Request;
+                request.Path = Microsoft.AspNetCore.Http.PathString.FromUriComponent(uri.AbsolutePath);
+                request.QueryString = new Microsoft.AspNetCore.Http.QueryString(uri.Query);
+                Assert.AreEqual($"{request.Path}{request.QueryString}",CollectionReplicationController.SignedExportPathAndQuery(uri));
+            }
+            Assert.AreEqual(path+"RegistryModelRecord",CollectionReplicationController.SignedExportPathAndQuery(new Uri(root,path+"RegistryModelRecord")));
+            Assert.AreEqual(path+"2027%20Rates",CollectionReplicationController.SignedExportPathAndQuery(new Uri(root,path+"2027%20Rates")));
+        }
+
+        [TestMethod]
         public void SnapshotConfirmationTracksScopeAndVersion()
         {
             var m = new CollectionReplicationManifest { ETag="one", RecordIds=new[]{"a"} };

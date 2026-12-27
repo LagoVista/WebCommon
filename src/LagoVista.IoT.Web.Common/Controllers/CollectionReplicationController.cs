@@ -225,10 +225,19 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return names.ToArray();
         }
 
+        [NonAction]
+        public static string SignedExportPathAndQuery(Uri url)
+        {
+            // The validator signs HttpRequest.Path + QueryString, not the raw escaped URI.
+            // ASP.NET decodes allowed path characters (notably the ':' in product scopes)
+            // and PathString re-escapes only characters that need escaping.
+            return Microsoft.AspNetCore.Http.PathString.FromUriComponent(url.AbsolutePath).ToString() + url.Query;
+        }
+
         private async Task<HttpResponseMessage> FetchAsync(Uri root,string collection,CancellationToken ct)
         {
             var url = new Uri(root, "/api/collection-replication/export/" + Uri.EscapeDataString(collection));
-            var path = url.PathAndQuery;
+            var path = SignedExportPathAndQuery(url);
             var headers = new SignedRequestHeaderBuilder().BuildHeaders(
                 new SignedRequestHeaderBuildContext
                 {
