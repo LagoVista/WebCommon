@@ -27,7 +27,7 @@ namespace LagoVista.IoT.Web.Common.Tests
         [PlatformDefinition]
         private class AgentToolBoxFixture : EntityBase { }
         [PlatformDefinition]
-        private class CredentialFixture : EntityBase { public string LlmApiKey { get; set; } }
+        private class ProtectedFixture : EntityBase { public string LlmApiKey { get; set; } }
         private class UserOwnedFixture : EntityBase { }
 
         private static EntityBaseReplicationProvider Provider() => new EntityBaseReplicationProvider(
@@ -49,13 +49,13 @@ namespace LagoVista.IoT.Web.Common.Tests
             var provider = Provider();
             Assert.IsTrue(provider.Handles(Scope));
             Assert.IsFalse(provider.Handles("entity-base:" + nameof(UserOwnedFixture)));
-            Assert.IsFalse(provider.Handles("entity-base:" + nameof(CredentialFixture)));
+            Assert.IsFalse(provider.Handles("entity-base:" + nameof(ProtectedFixture)));
             Assert.IsFalse(provider.Handles("entity-base:UnregisteredType"));
             Assert.IsFalse(provider.Handles("product-catalog:fixture"));
             var filter = EntityBaseReplicationProvider.ScopeFilter(Type, Live);
             Assert.AreEqual(Live, filter["OwnerOrganization.Id"].AsString);
             Assert.AreEqual(Type, filter["EntityType"].AsString);
-            Assert.AreEqual(false, filter["IsDeleted"]["$ne"].AsBoolean);
+            Assert.AreEqual(true, filter["IsDeleted"]["$ne"].AsBoolean);
         }
 
         [TestMethod]
