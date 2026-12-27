@@ -278,8 +278,13 @@ namespace LagoVista.IoT.Web.Common.Tests
                 foreach (var parameter in method.GetParameters())
                     Assert.IsFalse(parameter.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), true));
             }
-            Assert.AreEqual(11, count);
+            Assert.AreEqual(12, count);
             Assert.IsTrue(Attribute.IsDefined(type.GetMethod(nameof(CollectionReplicationController.TrackedMediaInventoryAsync)), typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute)));
+            var verify=type.GetMethod(nameof(CollectionReplicationController.VerifyTrackedMediaAsync));
+            var endpoint=(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute)Attribute.GetCustomAttribute(verify,typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute));
+            Assert.IsNotNull(endpoint);
+            Assert.IsTrue(endpoint.DevOnly);
+            Assert.IsTrue(Attribute.IsDefined(verify,typeof(Microsoft.AspNetCore.Mvc.HttpGetAttribute)));
             Assert.IsTrue(Attribute.IsDefined(type.GetMethod(nameof(CollectionReplicationController.BootstrapTrackedAsync)), typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute)));
         }
 
