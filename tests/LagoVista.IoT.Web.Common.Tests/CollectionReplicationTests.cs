@@ -118,11 +118,65 @@ namespace LagoVista.IoT.Web.Common.Tests
                 .Add("Unchanged",22).Add("Failed",new BsonArray{new BsonDocument("Id","d").Add("Reason","conflict")});
             var run = RegistrySyncRun.FromJournal(row);
             Assert.AreEqual(date,run.StartedUtc);
+            Assert.AreEqual("Sync",run.Action);
+            Assert.IsNull(run.DevRecordCount);
+            Assert.IsNull(run.LiveRecordCount);
+            Assert.AreEqual(0,run.PotentialConflicts.Length);
             Assert.AreEqual("a",run.Created[0]);
             Assert.AreEqual("b",run.Updated[0]);
             Assert.AreEqual("c",run.DestinationOnly[0]);
             Assert.AreEqual(22,run.Unchanged);
             Assert.AreEqual("conflict",run.Failed["d"]);
+        }
+
+        [TestMethod]
+        public async Task DevCheckRecordsScopedInventoryAndNeverReplicates()
+        {
+            var env=new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var manifest=new CollectionReplicationManifest {
+                CollectionName="RegistryModelRecord", ETag="v1", Enabled=true,
+                Organization=LagoVista.Core.Models.EntityHeader.Create(Owner,"Software Logistics"),
+                RecordIds=new[]{"fixture"}, LastSyncDate=DateTime.UtcNow.AddDays(-1)
+            };
+            var saved=manifest.LastSyncDate;
+            var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
+            store.Setup(x=>x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(),It.IsAny<CancellationToken>()))
+                .ReturnsAsync(manifest);
+            store.Setup(x=>x.UpdateAsync(manifest,It.IsAny<CancellationToken>()))
+                .Callback(()=>manifest.ETag="v2").Returns(Task.CompletedTask);
+            var db=new Mock<IMongoDatabase>(MockBehavior.Strict);
+            var records=new Mock<IMongoCollection<BsonDocument>>(MockBehavior.Strict);
+            var journal=new Mock<IMongoCollection<BsonDocument>>();
+            db.Setup(x=>x.GetCollection<BsonDocument>(manifest.CollectionName,It.IsAny<MongoCollectionSettings>())).Returns(records.Object);
+            db.Setup(x=>x.GetCollection<BsonDocument>("CollectionReplicationRun",It.IsAny<MongoCollectionSettings>())).Returns(journal.Object);
+            records.Setup(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
+                It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()))
+                .Returns(()=>Task.FromResult(Rows(new BsonDocument("_id","fixture"),new BsonDocument("_id","other"))));
+            BsonDocument logged=null;
+            journal.Setup(x=>x.InsertOneAsync(It.IsAny<BsonDocument>(),It.IsAny<InsertOneOptions>(),It.IsAny<CancellationToken>()))
+                .Callback<BsonDocument,InsertOneOptions,CancellationToken>((row,o,ct)=>logged=row).Returns(Task.CompletedTask);
+            journal.Setup(x=>x.DeleteManyAsync(It.IsAny<FilterDefinition<BsonDocument>>(),It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new DeleteResult.Acknowledged(0));
+            var controller=new FixtureController(store.Object,env.Object,db.Object);
+            var result=await controller.CheckAsync(manifest.CollectionName);
+            Assert.IsTrue(result.Successful);
+            Assert.AreEqual(1, result.Result.DevRecordCount);
+            Assert.IsNull(result.Result.LiveRecordCount);
+            Assert.AreEqual("v2", result.Result.ManifestVersion);
+            Assert.IsNotNull(manifest.LastCheckedDate);
+            Assert.AreEqual(saved,manifest.LastSyncDate);
+            Assert.IsNull(manifest.LastAppliedDate);
+            Assert.IsNotNull(logged);
+            var run=RegistrySyncRun.FromJournal(logged);
+            Assert.AreEqual("Inventory",run.Action);
+            Assert.AreEqual(1,run.DevRecordCount);
+            Assert.IsNull(run.LiveRecordCount);
+            Assert.AreEqual(0,run.Created.Length);
+            Assert.AreEqual(0,run.Updated.Length);
+            records.Verify(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
+                It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()),Times.Once);
+            store.Verify(x=>x.UpdateAsync(manifest,It.IsAny<CancellationToken>()),Times.Once);
         }
 
         [TestMethod]
@@ -244,6 +298,10 @@ namespace LagoVista.IoT.Web.Common.Tests
             var controller = new FixtureController(store.Object,env.Object,Inventory());
             var item = new CollectionReplicationManifest { CollectionName="RegistryModelRecord", ETag="v1", LastSyncDate=DateTime.UtcNow };
             var date = item.LastSyncDate;
+            item.DisplayName="Model Registry";
+            item.LastCheckedDate=DateTime.UtcNow;
+            item.DevRecordCount=25;
+            item.LiveRecordCount=25;
             store.Setup(x => x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(), It.IsAny<CancellationToken>())).ReturnsAsync(item);
             store.Setup(x => x.UpdateAsync(item, It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
             var request = new ReplicationSettingsInput { CollectionName=item.CollectionName, ExpectedVersion="old",
@@ -252,9 +310,16 @@ namespace LagoVista.IoT.Web.Common.Tests
             request.ExpectedVersion="v1";
             Assert.IsTrue((await controller.SaveAsync(request)).Successful);
             Assert.AreEqual(date, item.LastSyncDate);
+            Assert.AreEqual("Model Registry",item.DisplayName);
+            Assert.AreEqual(25,item.LiveRecordCount);
+            request.DisplayName=" Friendly name ";
             request.RecordIds = new[] { "term" };
             Assert.IsTrue((await controller.SaveAsync(request)).Successful);
             Assert.IsNull(item.LastSyncDate);
+            Assert.IsNull(item.LastCheckedDate);
+            Assert.IsNull(item.LiveRecordCount);
+            Assert.IsNull(item.DevRecordCount);
+            Assert.AreEqual("Friendly name",item.DisplayName);
             item.LastSyncDate = date;
             request.ResetLastSyncDate=true;
             Assert.IsTrue((await controller.SaveAsync(request)).Successful);

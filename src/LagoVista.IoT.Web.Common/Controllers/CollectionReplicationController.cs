@@ -47,12 +47,17 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public UtcTimestamp LastUpdatedDate { get; set; }
         public string ETag { get; set; }
         public string CollectionName { get; set; }
+        public string DisplayName { get; set; }
         public bool Enabled { get; set; }
         public string[] RecordIds { get; set; } = Array.Empty<string>();
         public string[] ExcludedFields { get; set; } = Array.Empty<string>();
         public DateTime? LastSyncDate { get; set; }
         public DateTime? LastSyncAttemptDate { get; set; }
         public DateTime? LastFullReconciliationDate { get; set; }
+        public DateTime? LastCheckedDate { get; set; }
+        public DateTime? LastAppliedDate { get; set; }
+        public int? DevRecordCount { get; set; }
+        public int? LiveRecordCount { get; set; }
 
         public ApplicationDataReplicationManifest Scope() => new ApplicationDataReplicationManifest
         {
@@ -63,6 +68,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
     public sealed class ReplicationSettingsInput
     {
         public string CollectionName { get; set; }
+        // Null preserves the existing name for older clients; an empty string clears it.
+        public string DisplayName { get; set; }
         public bool Enabled { get; set; }
         public string[] RecordIds { get; set; }
         public string[] ExcludedFields { get; set; }
@@ -93,6 +100,9 @@ namespace LagoVista.IoT.Web.Common.Controllers
     public sealed class ReplicationPreview
     {
         public string PreviewToken { get; set; }
+        public string ManifestVersion { get; set; }
+        public int? DevRecordCount { get; set; }
+        public int? LiveRecordCount { get; set; }
         public string Destination { get; set; } = "Supplied DEV snapshot";
         public ApplicationDataReplicationResult Comparison { get; set; }
         public string[] PotentialConflicts { get; set; }
@@ -101,6 +111,10 @@ namespace LagoVista.IoT.Web.Common.Controllers
     public sealed class RegistrySyncRun
     {
         public DateTime StartedUtc { get; set; }
+        public string Action { get; set; }
+        public int? DevRecordCount { get; set; }
+        public int? LiveRecordCount { get; set; }
+        public string[] PotentialConflicts { get; set; }
         public int Unchanged { get; set; }
         public string[] Created { get; set; }
         public string[] Updated { get; set; }
@@ -109,9 +123,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public static RegistrySyncRun FromJournal(BsonDocument row)
         {
-            string[] Ids(string key) => row[key].AsBsonArray.Select(x=>x.AsString).ToArray();
+            string[] Ids(string key) => row.GetValue(key,new BsonArray()).AsBsonArray.Select(x=>x.AsString).ToArray();
+            int? Count(string key) => row.GetValue(key,BsonNull.Value).IsInt32 ? row[key].AsInt32 : (int?)null;
             return new RegistrySyncRun {
                 StartedUtc = row["StartedUtc"].AsBsonDateTime.ToUniversalTime(),
+                Action = row.GetValue("Action","Sync").AsString,
+                DevRecordCount = Count("DevRecordCount"), LiveRecordCount = Count("LiveRecordCount"),
+                PotentialConflicts = Ids("PotentialConflicts"),
                 Created = Ids("Created"), Updated = Ids("Updated"), DestinationOnly = Ids("DestinationOnly"),
                 Unchanged = row["Unchanged"].AsInt32,
                 Failed = row["Failed"].AsBsonArray.ToDictionary(x=>x["Id"].AsString,x=>x["Reason"].AsString)
@@ -287,7 +305,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var db = Database();
             var rows = await db.GetCollection<BsonDocument>("CollectionReplicationRun")
                 .Find(new BsonDocument("Organization.Id",Target).Add("CollectionName",collection))
-                .Sort(new BsonDocument("StartedUtc",-1)).Limit(20).ToListAsync(ct);
+                .Sort(new BsonDocument("StartedUtc",-1)).Limit(100).ToListAsync(ct);
             var history = new RegistrySyncHistory { Runs = rows.Select(RegistrySyncRun.FromJournal).ToArray() };
             var ids = history.Runs.SelectMany(r=>r.Created.Concat(r.Updated).Concat(r.DestinationOnly).Concat(r.Failed.Keys))
                 .Distinct().ToArray();
@@ -319,7 +337,23 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 .Where(value=>value.IsString).Select(value=>value.AsString).Where(Eligible).Distinct())
             {
                 var item = await Load(name, ct);
-                if (item?.CollectionName == name) items.Add(item);
+                if (item?.CollectionName == name)
+                {
+                    // Existing manifests predate these status fields. Recover actual applied
+                    // timestamps from the retained journal, without changing the saved manifest.
+                    if (!item.LastAppliedDate.HasValue)
+                    {
+                        var previous = await Database().GetCollection<BsonDocument>("CollectionReplicationRun")
+                            .Find(new BsonDocument("Organization.Id",Target).Add("CollectionName",name)
+                                .Add("Action",new BsonDocument("$nin",new BsonArray { "Check","Inventory" }))
+                                .Add("$or",new BsonArray {
+                                    new BsonDocument("Created.0",new BsonDocument("$exists",true)),
+                                    new BsonDocument("Updated.0",new BsonDocument("$exists",true)) }))
+                            .Sort(new BsonDocument("StartedUtc",-1)).Limit(1).FirstOrDefaultAsync(ct);
+                        if (previous != null) item.LastAppliedDate = previous["StartedUtc"].AsBsonDateTime.ToUniversalTime();
+                    }
+                    items.Add(item);
+                }
             }
             return InvokeResult<List<CollectionReplicationManifest>>.Create(items);
         }
@@ -352,9 +386,18 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 Id = NormalizedId32.Parse(ManifestId(input.CollectionName)),
                 Organization = EntityHeader.Create(Target, _config[Dev ? "DefinitionRelease:DevOrganizationName" : "DefinitionRelease:LiveOrganizationName"] ?? "Software Logistics"), CollectionName = input.CollectionName
             };
-            if (input.ResetLastSyncDate || !item.RecordIds.ToHashSet().SetEquals(input.RecordIds) ||
-                !item.ExcludedFields.ToHashSet().SetEquals(input.ExcludedFields))
+            var scopeChanged = !item.RecordIds.ToHashSet().SetEquals(input.RecordIds) ||
+                !item.ExcludedFields.ToHashSet().SetEquals(input.ExcludedFields);
+            if (input.ResetLastSyncDate || scopeChanged)
                 item.LastSyncDate = null;
+            if (scopeChanged)
+            {
+                item.LastCheckedDate = null;
+                item.DevRecordCount = null;
+                item.LiveRecordCount = null;
+            }
+            if (input.DisplayName != null)
+                item.DisplayName = input.DisplayName.Trim();
             item.Enabled = input.Enabled;
             item.RecordIds = input.RecordIds;
             item.ExcludedFields = input.ExcludedFields;
@@ -480,7 +523,59 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return await PullCoreAsync(collection, confirmation, ct);
         }
 
-        private async Task<InvokeResult<ReplicationPreview>> PullCoreAsync(string collection, SyncConfirmation confirmation, CancellationToken ct)
+        // Unlike the existing stateless preview endpoint, this explicit UI action
+        // records a check in the local manifest and journal. No business records are written.
+        [HttpPost("check/{collection}")]
+        public async Task<InvokeResult<ReplicationPreview>> CheckAsync([FromRoute] string collection, CancellationToken ct = default)
+        {
+            if (!Dev) return await PullCoreAsync(collection, null, ct, recordCheck:true);
+            if (!Local || !Allowed(collection))
+                return InvokeResult<ReplicationPreview>.FromError("Collection unavailable.");
+            var manifest = await Load(collection, ct);
+            if (manifest == null || manifest.CollectionName != collection)
+                return InvokeResult<ReplicationPreview>.FromError("Matching manifest required.");
+            var inventory = await InventoryAsync(collection,ct);
+            if (!inventory.Successful) return InvokeResult<ReplicationPreview>.FromError("DEV inventory unavailable.");
+            var ids = manifest.RecordIds.ToHashSet();
+            var count = inventory.Result.Count(row=>ids.Count==0 || ids.Contains(BsonDocument.Parse(row)["_id"].AsString));
+            var preview = new ReplicationPreview { Destination="DEV inventory", DevRecordCount=count, PotentialConflicts=Array.Empty<string>() };
+            await RecordCheckAsync(manifest,preview,"Inventory",ct);
+            return InvokeResult<ReplicationPreview>.Create(preview);
+        }
+
+        private async Task RecordCheckAsync(CollectionReplicationManifest manifest, ReplicationPreview preview, string action, CancellationToken ct)
+        {
+            var started = DateTime.UtcNow;
+            manifest.LastCheckedDate = started;
+            manifest.DevRecordCount = preview.DevRecordCount;
+            manifest.LiveRecordCount = preview.LiveRecordCount;
+            await _store.UpdateAsync(manifest,ct);
+            await JournalAsync(manifest,preview,action,started,ct);
+            preview.ManifestVersion = manifest.ETag;
+        }
+
+        private async Task JournalAsync(CollectionReplicationManifest manifest, ReplicationPreview preview, string action, DateTime started, CancellationToken ct)
+        {
+            var comparison = preview.Comparison;
+            var owner = new BsonDocument("Id",Target).Add("Text",manifest.Organization.Text);
+            var journal = Database().GetCollection<BsonDocument>("CollectionReplicationRun");
+            await journal.InsertOneAsync(new BsonDocument("Organization",owner)
+                .Add("CollectionName",manifest.CollectionName).Add("StartedUtc",started).Add("Action",action)
+                .Add("DevRecordCount",preview.DevRecordCount.HasValue ? new BsonInt32(preview.DevRecordCount.Value) : (BsonValue)BsonNull.Value)
+                .Add("LiveRecordCount",preview.LiveRecordCount.HasValue ? new BsonInt32(preview.LiveRecordCount.Value) : (BsonValue)BsonNull.Value)
+                .Add("Created",new BsonArray(comparison?.Created ?? new List<string>()))
+                .Add("Updated",new BsonArray(comparison?.Updated ?? new List<string>()))
+                .Add("Unchanged",comparison?.Unchanged.Count ?? 0)
+                .Add("DestinationOnly",new BsonArray(comparison?.DestinationOnly ?? new List<string>()))
+                .Add("PotentialConflicts",new BsonArray(preview.PotentialConflicts ?? Array.Empty<string>()))
+                .Add("Failed",new BsonArray((comparison?.Failed ?? new Dictionary<string,string>())
+                    .Select(x=>new BsonDocument("Id",x.Key).Add("Reason",x.Value)))),
+                cancellationToken:ct);
+            await journal.DeleteManyAsync(new BsonDocument("Organization.Id",Target).Add("CollectionName",manifest.CollectionName)
+                .Add("StartedUtc",new BsonDocument("$lt",started.AddMonths(-6))),ct);
+        }
+
+        private async Task<InvokeResult<ReplicationPreview>> PullCoreAsync(string collection, SyncConfirmation confirmation, CancellationToken ct, bool recordCheck = false)
         {
             if (signing == null || !Coordinator || !Local || !Valid(Owner) || collection == null || !Supported(collection) ||
                 !Uri.TryCreate(_config["DefinitionRelease:DevBaseUrl"], UriKind.Absolute, out var root) ||
@@ -511,6 +606,14 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 if (provider != null) await provider.ValidateAsync(collection, Organization(Target), source, local, ct);
                 var preview = await CompareAsync(manifest,source,local,ct,Target,Owner,provider);
                 preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : "Local product catalog (signed DEV pull)";
+                var ids = manifest.RecordIds.ToHashSet();
+                preview.DevRecordCount = source.Count(row=>ids.Count==0 || ids.Contains(row["_id"].AsString));
+                preview.LiveRecordCount = local.Count;
+                if (confirmation == null && recordCheck)
+                    await RecordCheckAsync(manifest,preview,"Check",ct);
+                // An explicit check updates metadata and therefore its ETag. Bind the
+                // token to the new manifest version, not the pre-check version.
+                preview.ManifestVersion = manifest.ETag;
                 preview.PreviewToken = SnapshotToken(manifest, source, local);
                 if (confirmation == null) return InvokeResult<ReplicationPreview>.Create(preview);
                 if (confirmation.ExpectedVersion != manifest.ETag || confirmation.PreviewToken != preview.PreviewToken ||
@@ -523,23 +626,21 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 var applied = provider == null
                     ? await MongoApplicationDataReplication.ApplyScopedSnapshotAsync(manifest.Scope(),source,Owner,local,owner,db,ct)
                     : await provider.ApplyAsync(collection, Organization(Target), UserEntityHeader, source, local, preview.Comparison, ct);
-                var journal = db.GetCollection<BsonDocument>("CollectionReplicationRun");
-                await journal.InsertOneAsync(new BsonDocument("Organization",owner)
-                    .Add("CollectionName",collection).Add("StartedUtc",started)
-                    .Add("Created",new BsonArray(applied.Created)).Add("Updated",new BsonArray(applied.Updated))
-                    .Add("Unchanged",applied.Unchanged.Count).Add("DestinationOnly",new BsonArray(applied.DestinationOnly))
-                    .Add("Failed",new BsonArray(applied.Failed.Select(x=>new BsonDocument("Id",x.Key).Add("Reason",x.Value)))),
-                    cancellationToken:ct);
+                preview.Comparison = applied;
+                preview.PreviewToken = null;
+                // On partial failure, the actual count is unknown until another check.
+                preview.LiveRecordCount = applied.Failed.Count == 0 ? local.Count + applied.Created.Count : (int?)null;
+                manifest.DevRecordCount = preview.DevRecordCount;
+                manifest.LiveRecordCount = preview.LiveRecordCount;
+                if (applied.Created.Count + applied.Updated.Count > 0) manifest.LastAppliedDate = started;
                 if (applied.Failed.Count == 0)
                 {
                     manifest.LastSyncDate = started;
                     manifest.LastFullReconciliationDate = started;
-                    await _store.UpdateAsync(manifest,ct);
                 }
-                await journal.DeleteManyAsync(new BsonDocument("Organization.Id",Target).Add("CollectionName",collection)
-                    .Add("StartedUtc",new BsonDocument("$lt",started.AddMonths(-6))),ct);
-                preview.Comparison = applied;
-                preview.PreviewToken = null;
+                await JournalAsync(manifest,preview,"Sync",started,ct);
+                await _store.UpdateAsync(manifest,ct);
+                preview.ManifestVersion = manifest.ETag;
                 return InvokeResult<ReplicationPreview>.Create(preview);
             }
         }
