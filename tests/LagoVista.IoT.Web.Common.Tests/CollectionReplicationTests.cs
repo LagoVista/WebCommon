@@ -182,7 +182,7 @@ namespace LagoVista.IoT.Web.Common.Tests
                 foreach (var parameter in method.GetParameters())
                     Assert.IsFalse(parameter.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), true));
             }
-            Assert.AreEqual(8, count);
+            Assert.AreEqual(9, count);
         }
 
         private static IConfiguration Settings()
