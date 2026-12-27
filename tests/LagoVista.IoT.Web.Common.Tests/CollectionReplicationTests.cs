@@ -33,18 +33,49 @@ namespace LagoVista.IoT.Web.Common.Tests
             return cursor.Object;
         }
 
-        private static IMongoDatabase Inventory()
+        private static IMongoDatabase Inventory(params string[] extra)
         {
             var db=new Mock<IMongoDatabase>(MockBehavior.Strict);
             var rows=new Mock<IMongoCollection<BsonDocument>>();
             db.Setup(x=>x.ListCollectionNamesAsync(It.IsAny<ListCollectionNamesOptions>(),It.IsAny<CancellationToken>()))
-                .Returns(()=>Task.FromResult(Rows("RegistryModelRecord","IntelligenceRegistryRecord","InstitutionalGlossaryTerm",
-                    "DevOpsCredential","CollectionReplicationRun","SecretDefinition","AgentSessionStorageRecord","bad/path")));
+                .Returns(()=>Task.FromResult(Rows(new List<string>(extra) { "RegistryModelRecord","IntelligenceRegistryRecord","InstitutionalGlossaryTerm",
+                    "DevOpsCredential","CollectionReplicationRun","SecretDefinition","AgentSessionStorageRecord","bad/path" }.ToArray())));
             db.Setup(x=>x.GetCollection<BsonDocument>(It.IsAny<string>(),It.IsAny<MongoCollectionSettings>())).Returns(rows.Object);
             rows.Setup(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
                 It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()))
                 .Returns(()=>Task.FromResult(Rows(new BsonDocument("_id","fixture"))));
             return db.Object;
+        }
+
+        [TestMethod]
+        public async Task PlatformDataAndNewNamesNeedNoCatalogEntry()
+        {
+            var names = new[] {
+                "AmbassadorDefinition", "VisitorEngagementPolicy", "VisitorConversationFlowState",
+                "VisitorConversationFlowTransitionDefinition", "ConversationFlowDefinition", "ConversationFlowState",
+                "ConversationFlowTransitionDefinition", "SopStateTemplateDefinition", "ArtifactMapperDefinition",
+                "ArtifactPurposeClusterSet", "GradingQualityStandardDocument", "GradingSpecificationDocument",
+                "EntityImprovementSpecificationDocument", "Dashboard", "TurnLibrary", "AuthScenarioDefinition",
+                "MbsPersonaDefinition", "TokenPricing", "future-products.v2", "2027 Rates", "UserGuide"
+            };
+            var env = new Mock<IWebHostEnvironment>();
+            env.SetupGet(x=>x.EnvironmentName).Returns("DEV");
+            var store = new Mock<IApplicationDataStore>(MockBehavior.Strict);
+            store.Setup(x=>x.GetAsync<CollectionReplicationManifest>(It.IsAny<StorageKey>(),It.IsAny<CancellationToken>()))
+                .ReturnsAsync((CollectionReplicationManifest)null);
+            store.Setup(x=>x.InsertAsync(It.IsAny<CollectionReplicationManifest>(),It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+            var api = new FixtureController(store.Object,env.Object,Inventory(names));
+            var discovered = (await api.CollectionsAsync()).Result;
+            var ids = new HashSet<string>();
+            foreach (var name in names)
+            {
+                CollectionAssert.Contains(discovered,name);
+                var saved = await api.SaveAsync(new ReplicationSettingsInput { CollectionName=name,Enabled=true,
+                    RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() });
+                Assert.IsTrue(saved.Successful,name);
+                Assert.AreEqual(name,saved.Result.CollectionName);
+                Assert.IsTrue(ids.Add(saved.Result.Id.ToString()),name);
+            }
         }
 
         [TestMethod]
@@ -55,7 +86,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             var store=new Mock<IApplicationDataStore>(MockBehavior.Strict);
             var api=new FixtureController(store.Object,env.Object,Inventory());
             CollectionAssert.AreEquivalent(new[]{"RegistryModelRecord","IntelligenceRegistryRecord"},(await api.CollectionsAsync()).Result);
-            foreach(var name in new[]{"InstitutionalGlossaryTerm","CollectionReplicationRun","Unapproved","bad/path"})
+            foreach(var name in new[]{"InstitutionalGlossaryTerm","CollectionReplicationRun","DevOpsCredential","AgentSessionStorageRecord","_inventory","system.views","SecretDefinition","bad/path"})
             {
                 Assert.IsFalse((await api.SaveAsync(new ReplicationSettingsInput { CollectionName=name,
                     RecordIds=Array.Empty<string>(),ExcludedFields=Array.Empty<string>() })).Successful);
@@ -229,7 +260,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.IsTrue((await controller.SaveAsync(request)).Successful);
             Assert.IsNull(item.LastSyncDate);
             store.Verify(x => x.UpdateAsync(item, It.IsAny<CancellationToken>()), Times.Exactly(3));
-            Assert.IsFalse((await controller.ReadAsync("Unapproved")).Successful);
+            Assert.IsFalse((await controller.ReadAsync("DevOpsCredential")).Successful);
             env.SetupGet(x => x.EnvironmentName).Returns("Production");
             Assert.IsFalse((await controller.ReadAsync(item.CollectionName)).Successful);
             Assert.IsFalse((await controller.SaveAsync(request)).Successful);

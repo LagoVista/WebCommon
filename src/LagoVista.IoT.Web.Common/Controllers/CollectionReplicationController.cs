@@ -125,15 +125,34 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private const string Registry = "RegistryModelRecord";
         internal const string Discovery = "_inventory";
 
-        // Only platform definition families. Operational, identity and secret stores are never selectable.
+        // Discovery is driven by the scoped DEV inventory, never a business naming convention.
+        private static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            Discovery, nameof(CollectionReplicationManifest), "ApplicationDataReplicationManifest", "CollectionReplicationRun",
+            "InstitutionalGlossaryTerm", "DevOpsCredential", "VerificationCodeRecord", "InvitationRecord",
+            "OrgMembershipRecord", "AgentSessionStorageRecord", "AgentSessionChapterArchive", "ParticipantSession",
+            "IntelligenceSession", "AnonymousVisitorRecord", "VisitorConversation", "VisitorProfile", "VtmMeeting", "MemoryNote",
+            "ExternalIntelligenceHostRecord", "ExternalIntelligenceProvider", "AppInstanceRecord",
+            "BuildAgentRegistrationRecord", "BuildServerRegistrationRecord", "HostRepositoryEnrollmentApproval",
+            "KubernetesEnvironmentStatus", "ProvisionalEnvironmentRecord", "SoftwareComponent", "SoftwareComponentDefinitionFeedState",
+            "SoftwareComponentSyncCheckpoint", "ProcessExecution", "Workspace", "WorkspaceExecution",
+            "AuthCatalogMigration", "AuthCatalogMigrationBackup", "StorageMigrationStateRecord",
+            "D3MDestinationStageRecord", "D3MReleaseManifestRecord", "D3MReleasePayloadRecord",
+            "F452EngineeringWorkMigrationBackup", "EntityMigration202608Progress",
+            "SourceFile", "SourceIndexRevision", "SourceSymbol", "Workstream", "WorkstreamTask", "QuickFix",
+            "AarReviewAuthorityRecord", "ChangeRequestAuthorityRecord", "DevOpsActivityAuthorityRecord",
+            "FindingAuthorityRecord", "TaskAuthorityRecord", "WorkspaceAuthorityRecord", "WorkstreamAuthorityRecord",
+            "WorkstreamCoordinationAuthorityRecord"
+        };
+
         internal static bool Eligible(string name)
         {
-            if (name == Registry) return true;
-            if (String.IsNullOrEmpty(name) || !System.Text.RegularExpressions.Regex.IsMatch(name,
-                @"\A[A-Z][A-Za-z0-9_]*(Definition|RegistryRecord|FlowState|EngagementPolicy|SpecificationDocument|StandardDocument|PurposeClusterSet)\z"))
+            if (String.IsNullOrWhiteSpace(name) || Reserved.Contains(name) ||
+                name.StartsWith("system.",StringComparison.OrdinalIgnoreCase) ||
+                name == "." || name == ".." || name.Any(ch=>Char.IsControl(ch) || ch == '/' || ch == '\\' || ch == '$'))
                 return false;
             return !System.Text.RegularExpressions.Regex.IsMatch(name,
-                "Credential|Secret|Token|Password|PrivateKey|ApiKey|Session|User|Tenant|Membership|Auth|Invitation|Verification|Replication|Glossary|^D3M|^Mbs|^DevOps|^Workstream|^ExternalIntelligence",
+                "Credential|Secret|Password|PrivateKey|ApiKey|AccessToken|RefreshToken|SessionToken|SigningKey|ConnectionString",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         }
 
@@ -161,7 +180,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         private async Task<HttpResponseMessage> FetchAsync(Uri root,string collection,CancellationToken ct)
         {
-            var url = new Uri(root, "/api/collection-replication/export/" + collection);
+            var url = new Uri(root, "/api/collection-replication/export/" + Uri.EscapeDataString(collection));
             var path = url.PathAndQuery;
             var headers = new SignedRequestHeaderBuilder().BuildHeaders(
                 new SignedRequestHeaderBuildContext
