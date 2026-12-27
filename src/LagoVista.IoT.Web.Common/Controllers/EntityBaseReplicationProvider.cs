@@ -21,23 +21,26 @@ namespace LagoVista.IoT.Web.Common.Controllers
     public sealed class EntityBaseReplicationProvider : ICollectionReplicationProvider
     {
         public const string Prefix = "entity-base:";
+        public const string TrackedPrefix = "tracked-entity-base:";
         private const string Collection = DocumentCollectionNameResolver.EntitiesCollectionName;
         private readonly IMongoDocumentStorageConnectionSettings _settings;
         private readonly IMongoStorageClientFactory _factory;
         private readonly IDocumentCollectionNameResolver _resolver;
         private readonly ICacheProvider _cache;
         private readonly IEntityListCacheInvalidator _lists;
+        private readonly TrackedReplicationEntities _tracking;
         private readonly Lazy<Dictionary<string, Type>> _types;
 
         public EntityBaseReplicationProvider(IMongoDocumentStorageConnectionSettings settings,
             IMongoStorageClientFactory factory, IDocumentCollectionNameResolver resolver,
-            ICacheProvider cache = null, IEntityListCacheInvalidator lists = null)
+            ICacheProvider cache = null, IEntityListCacheInvalidator lists = null, TrackedReplicationEntities tracking = null)
         {
             _settings = settings;
             _factory = factory;
             _resolver = resolver;
             _cache = cache;
             _lists = lists;
+            _tracking = tracking;
             _types = new Lazy<Dictionary<string, Type>>(() => AppDomain.CurrentDomain.GetAssemblies()
                 .SelectMany(Types).Where(t => typeof(EntityBase).IsAssignableFrom(t) && !t.IsAbstract &&
                     _resolver.Resolve(_settings.DatabaseName, t) == Collection)
@@ -53,14 +56,61 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         // Scope is a persisted EntityType discriminator, not a CLR or attribute allowlist.
         // The optional CLR map above is only for cache invalidation.
-        public bool Handles(string scope) => scope != null && scope.StartsWith(Prefix, StringComparison.Ordinal) &&
-            !String.IsNullOrWhiteSpace(scope.Substring(Prefix.Length)) && CollectionReplicationController.Eligible(scope);
+        public static bool IsTracked(string scope) => scope?.StartsWith(TrackedPrefix, StringComparison.Ordinal) == true;
+        private static string ScopePrefix(string scope) => IsTracked(scope) ? TrackedPrefix : Prefix;
+        public bool Handles(string scope) => scope != null && scope.StartsWith(ScopePrefix(scope), StringComparison.Ordinal) &&
+            !String.IsNullOrWhiteSpace(scope.Substring(ScopePrefix(scope).Length)) && CollectionReplicationController.Eligible(scope);
 
-        private string TypeName(string scope) => Handles(scope) ? scope.Substring(Prefix.Length) :
+        private string TypeName(string scope) => Handles(scope) ? scope.Substring(ScopePrefix(scope).Length) :
             throw new InvalidOperationException("Invalid EntityBase scope.");
 
-        private IMongoCollection<BsonDocument> Documents() =>
-            _factory.GetDatabase(_settings.BuildConnectionString(), _settings.DatabaseName).GetCollection<BsonDocument>(Collection);
+        private IMongoCollection<BsonDocument> Documents(string scope = null)
+        {
+            var collection = Collection;
+            if (IsTracked(scope))
+            {
+                var type = TypeName(scope);
+                // MediaResource and MediaLibrary have an explicit shared physical collection.
+                collection = type == TrackedReplicationEntities.MediaResource || type == TrackedReplicationEntities.MediaLibrary
+                    ? TrackedReplicationEntities.MediaCollection
+                    : _resolver.TryResolve(_settings.DatabaseName, type, out var resolved) ? resolved : Collection;
+            }
+            return _factory.GetDatabase(_settings.BuildConnectionString(), _settings.DatabaseName).GetCollection<BsonDocument>(collection);
+        }
+
+        private bool SourceTracked(string scope, EntityHeader org) => IsTracked(scope) && _tracking?.IsSource(org.Id) == true;
+        public Task<IReadOnlyList<BsonDocument>> TrackedInventoryAsync(string scope, EntityHeader org,
+            string[] ids = null, DateTimeOffset? since = null, DateTimeOffset? until = null, CancellationToken ct = default)
+        {
+            if (!SourceTracked(scope, org)) throw new InvalidOperationException("Tracked scope requires the configured source organization.");
+            return _tracking.ReadAsync(org.Id, TrackedReplicationEntities.EntityBase, TypeName(scope), since, until, ids, ct);
+        }
+
+        public async Task<IReadOnlyList<BsonDocument>> ReadTrackedRowsAsync(string scope, EntityHeader org,
+            IReadOnlyList<BsonDocument> candidates, CancellationToken ct)
+        {
+            if (candidates.Count == 0) return Array.Empty<BsonDocument>();
+            var stamps = candidates.ToDictionary(x => x["RecordId"].AsString, x => x["LastUpdatedDate"]);
+            var rows = await Documents(scope).Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope), org.Id),
+                DateDrivenReplication.Ids(stamps.Keys.ToArray()))).ToListAsync(ct);
+            return rows.Select(row => TrackedEnvelope(row, org.Id, stamps[row["_id"].AsString])).ToArray();
+        }
+
+        public static BsonDocument TrackedEnvelope(BsonDocument row, string org, BsonValue trackingDate)
+        {
+            var envelope = Envelope(row, org);
+            envelope["LastUpdatedDate"] = trackingDate;
+            return envelope;
+        }
+
+        public async Task<int> CountIdsAsync(string scope, EntityHeader org, string[] ids, CancellationToken ct)
+        {
+            if (ids == null || ids.Length == 0) return 0;
+            if (SourceTracked(scope, org))
+                return (await TrackedInventoryAsync(scope, org, ids, ct: ct)).Count;
+            return (int)await Documents(scope).CountDocumentsAsync(DateDrivenReplication.And(
+                ScopeFilter(TypeName(scope), org.Id), DateDrivenReplication.Ids(ids)), cancellationToken: ct);
+        }
 
         public static BsonDocument ScopeFilter(string type, string owner) =>
             new BsonDocument("OwnerOrganization.Id", owner).Add("EntityType", type)
@@ -70,8 +120,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             using var types = await Documents().DistinctAsync<string>("EntityType",
                 new BsonDocument("OwnerOrganization.Id", organization.Id).Add("_id", new BsonDocument("$type", "string")), cancellationToken: ct);
-            return (await types.ToListAsync(ct)).Where(t => !String.IsNullOrWhiteSpace(t))
-                .Select(t => Prefix + t).Where(Handles).Distinct(StringComparer.Ordinal).OrderBy(t => t, StringComparer.Ordinal).ToArray();
+            var direct = (await types.ToListAsync(ct)).Where(t => !String.IsNullOrWhiteSpace(t)).Select(t => Prefix + t);
+            var tracked = _tracking == null ? Array.Empty<string>() :
+                await _tracking.DiscoverAsync(organization.Id, TrackedReplicationEntities.EntityBase, ct);
+            return direct.Concat(tracked.Select(t => TrackedPrefix + t)).Where(Handles)
+                .Distinct(StringComparer.Ordinal).OrderBy(t => t, StringComparer.Ordinal).ToArray();
         }
 
         public static BsonDocument Envelope(BsonDocument row, string organizationId)
@@ -83,27 +136,35 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public async Task<IReadOnlyList<BsonDocument>> ReadAsync(string scope, EntityHeader organization, bool source, CancellationToken ct)
         {
-            var rows = await Documents().Find(ScopeFilter(TypeName(scope), organization.Id)).ToListAsync(ct);
+            if (source && IsTracked(scope))
+                return await ReadTrackedRowsAsync(scope, organization, await TrackedInventoryAsync(scope, organization, ct: ct), ct);
+            var rows = await Documents(scope).Find(ScopeFilter(TypeName(scope), organization.Id)).ToListAsync(ct);
             return rows.Select(row => Envelope(row, organization.Id)).ToArray();
         }
 
         public async Task<IReadOnlyList<BsonDocument>> ReadChangesAsync(string scope, EntityHeader organization,
             DateTimeOffset since, DateTimeOffset until, CancellationToken ct)
         {
-            var rows = await Documents().Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope),organization.Id),
+            if (IsTracked(scope))
+                return await ReadTrackedRowsAsync(scope, organization, await TrackedInventoryAsync(scope, organization, since: since, until: until, ct: ct), ct);
+            var rows = await Documents(scope).Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope),organization.Id),
                 DateDrivenReplication.Window(since,until))).ToListAsync(ct);
             return rows.Select(row=>Envelope(row,organization.Id)).ToArray();
         }
 
         public async Task<IReadOnlyList<BsonDocument>> ReadIdsAsync(string scope, EntityHeader organization, string[] ids, CancellationToken ct)
         {
-            var rows = await Documents().Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope),organization.Id),
+            if (ids == null || ids.Length == 0) return Array.Empty<BsonDocument>();
+            if (SourceTracked(scope, organization))
+                return await ReadTrackedRowsAsync(scope, organization, await TrackedInventoryAsync(scope, organization, ids, ct: ct), ct);
+            var rows = await Documents(scope).Find(DateDrivenReplication.And(ScopeFilter(TypeName(scope),organization.Id),
                 DateDrivenReplication.Ids(ids))).ToListAsync(ct);
             return rows.Select(row=>Envelope(row,organization.Id)).ToArray();
         }
 
         public async Task<int> CountAsync(string scope, EntityHeader organization, CancellationToken ct) =>
-            (int)await Documents().CountDocumentsAsync(ScopeFilter(TypeName(scope),organization.Id),cancellationToken:ct);
+            SourceTracked(scope, organization) ? (await TrackedInventoryAsync(scope, organization, ct: ct)).Count :
+            (int)await Documents(scope).CountDocumentsAsync(ScopeFilter(TypeName(scope),organization.Id),cancellationToken:ct);
 
         public Task ValidateAsync(string scope, EntityHeader organization, IReadOnlyList<BsonDocument> source,
             IReadOnlyList<BsonDocument> destination, CancellationToken ct)
@@ -155,7 +216,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             result.DestinationOnly.AddRange(comparison.DestinationOnly);
             var byId = source.ToDictionary(x => x["_id"].AsString);
             var existing = destination.ToDictionary(x => x["_id"].AsString);
-            var collection = Documents();
+            var collection = Documents(scope);
             foreach (var id in comparison.Created.Concat(comparison.Updated))
             {
                 ct.ThrowIfCancellationRequested();

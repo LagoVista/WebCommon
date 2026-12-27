@@ -94,6 +94,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public int? SourceInventoryCount { get; set; }
     }
 
+    public sealed class TrackedReplicationBootstrapInput
+    {
+        public string CollectionName { get; set; }
+        public string[] RecordIds { get; set; } = Array.Empty<string>();
+        public bool Repair { get; set; }
+    }
+
     public sealed class SyncConfirmation
     {
         public string PreviewToken { get; set; }
@@ -110,6 +117,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string Destination { get; set; } = "Supplied DEV snapshot";
         public ApplicationDataReplicationResult Comparison { get; set; }
         public string[] PotentialConflicts { get; set; }
+        public string[] MissingTrackedIds { get; set; }
     }
 
     public sealed class RegistrySyncRun
@@ -165,11 +173,14 @@ namespace LagoVista.IoT.Web.Common.Controllers
         internal const string Discovery = "_inventory";
         internal const string ProviderPrefix = "product-catalog:";
         internal static bool ProviderScope(string name) => name?.StartsWith(ProviderPrefix, StringComparison.OrdinalIgnoreCase) == true ||
-            name?.StartsWith(EntityBaseReplicationProvider.Prefix, StringComparison.OrdinalIgnoreCase) == true;
+            name?.StartsWith(EntityBaseReplicationProvider.Prefix, StringComparison.OrdinalIgnoreCase) == true ||
+            name?.StartsWith(EntityBaseReplicationProvider.TrackedPrefix, StringComparison.OrdinalIgnoreCase) == true;
         private ICollectionReplicationProvider Provider(string scope) => _providers.SingleOrDefault(p=>p.Handles(scope));
         [NonAction]
         public static async Task<int> CountProviderScopeAsync(ICollectionReplicationProvider provider, string scope, EntityHeader organization, string[] ids, CancellationToken ct) =>
-            ids?.Length > 0 ? (await provider.ReadIdsAsync(scope, organization, ids, ct)).Count :
+            ids?.Length > 0 ? (provider is EntityBaseReplicationProvider entities && EntityBaseReplicationProvider.IsTracked(scope)
+                ? await entities.CountIdsAsync(scope, organization, ids, ct)
+                : (await provider.ReadIdsAsync(scope, organization, ids, ct)).Count) :
                 await provider.CountAsync(scope, organization, ct);
         private bool Supported(string scope) => Eligible(scope) && (!ProviderScope(scope) || Provider(scope) != null);
         private EntityHeader Organization(string id) => EntityHeader.Create(id,
@@ -187,7 +198,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
         // state, Mongo system namespaces and invalid route/collection names are reserved.
         private static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            Discovery, nameof(CollectionReplicationManifest), "ApplicationDataReplicationManifest", "CollectionReplicationRun"
+            Discovery, nameof(CollectionReplicationManifest), "ApplicationDataReplicationManifest", "CollectionReplicationRun", TrackedReplicationEntities.Collection
         };
 
         internal static bool Eligible(string name) =>
@@ -279,15 +290,17 @@ namespace LagoVista.IoT.Web.Common.Controllers
         private readonly IMongoStorageClientFactory _factory;
         private readonly ISignedServiceHttpClientSettings signing;
         private readonly ICollectionReplicationProvider[] _providers;
+        private readonly TrackedReplicationEntities _tracking;
         public CollectionReplicationController(IApplicationDataStore store, IWebHostEnvironment environment,
             IApplicationDataStorageSettings settings, IMongoStorageClientFactory factory, IConfiguration config,
             Microsoft.AspNetCore.Identity.UserManager<global::LagoVista.UserAdmin.Models.Users.AppUser> users,
             global::LagoVista.IoT.Logging.Loggers.IAdminLogger logger, ISignedServiceHttpClientSettings signing = null,
-            IEnumerable<ICollectionReplicationProvider> providers = null)
+            IEnumerable<ICollectionReplicationProvider> providers = null, TrackedReplicationEntities tracking = null)
             : base(users, logger)
         {
             this.signing = signing;
             _providers = providers?.ToArray() ?? Array.Empty<ICollectionReplicationProvider>();
+            _tracking = tracking;
             _config = config;
             _store = store;
             _environment = environment;
@@ -420,6 +433,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
         {
             if (!Allowed(collection)) return InvokeResult<string[]>.FromError("Collection unavailable.");
             var provider = Provider(collection);
+            if (provider is EntityBaseReplicationProvider tracked && EntityBaseReplicationProvider.IsTracked(collection))
+            {
+                var inventory = await tracked.TrackedInventoryAsync(collection, Organization(Owner), ct: ct);
+                return InvokeResult<string[]>.Create(inventory.Select(row => new BsonDocument("_id", row["RecordId"])
+                    .Add("LastUpdatedDate", row["LastUpdatedDate"]).ToJson()).ToArray());
+            }
             var rows = provider == null
                 ? (IReadOnlyList<BsonDocument>)await Database().GetCollection<BsonDocument>(collection)
                     .Find(new BsonDocument("Organization.Id", Owner))
@@ -427,6 +446,38 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 : (await provider.ReadAsync(collection, Organization(Owner), true, ct))
                     .Select(row=>new BsonDocument("_id",row["_id"]).Add("LastUpdatedDate",row.GetValue("LastUpdatedDate",BsonNull.Value))).ToArray();
             return InvokeResult<string[]>.Create(rows.Select(row => row.ToJson()).ToArray());
+        }
+
+        [McpEndpoint("replication-tracked-bootstrap", FamilyId="sys", DevOnly=true,
+            Description="Explicit DEV-only tracking index bootstrap or repair for a selected existing EntityBase or product-catalog root scope. Writes tracking records only; returns selected IDs and missing references, never raw business records or media bytes.")]
+        [HttpPost("tracked-bootstrap")]
+        public async Task<InvokeResult<MediaTrackingResult>> BootstrapTrackedAsync([FromBody] TrackedReplicationBootstrapInput input, CancellationToken ct = default)
+        {
+            if (!Allowed(input?.CollectionName) || _tracking?.IsSource(Owner) != true ||
+                input.RecordIds == null || input.RecordIds.Any(String.IsNullOrWhiteSpace) ||
+                EntityBaseReplicationProvider.IsTracked(input.CollectionName))
+                return InvokeResult<MediaTrackingResult>.FromError("Select a DEV source root collection and explicit scope.");
+            var provider = Provider(input.CollectionName);
+            if (provider == null) return InvokeResult<MediaTrackingResult>.FromError("Choose an EntityBase or product catalog root scope.");
+            var org = Organization(Owner);
+            var rows = input.RecordIds.Length == 0 ? await provider.ReadAsync(input.CollectionName, org, true, ct) :
+                await provider.ReadIdsAsync(input.CollectionName, org, input.RecordIds, ct);
+            var result = new MediaTrackingResult();
+            foreach (var row in rows)
+            {
+                var payload = row.GetValue("Payload", BsonNull.Value);
+                if (!payload.IsBsonDocument && !payload.IsString) continue;
+                var root = payload.IsBsonDocument ? payload.AsBsonDocument : BsonDocument.Parse(payload.AsString);
+                result.Merge(await _tracking.RegisterAttachmentsAsync(Owner, root, ct));
+            }
+            if (input.Repair)
+            {
+                foreach (var id in result.Media)
+                    await _tracking.TouchAsync(Owner, TrackedReplicationEntities.EntityBase, TrackedReplicationEntities.MediaResource, id, ct);
+                foreach (var id in result.Libraries)
+                    await _tracking.TouchAsync(Owner, TrackedReplicationEntities.EntityBase, TrackedReplicationEntities.MediaLibrary, id, ct);
+            }
+            return InvokeResult<MediaTrackingResult>.Create(result);
         }
 
         [McpEndpoint("replication-preview", FamilyId="sys", DevOnly=true, Description="Compare enabled manifest to a complete supplied DEV snapshot (destinationJson array of BSON JSON strings with DEV ownership, [] for empty). No writes or watermark changes. Selection is based on LastUpdatedDate.")]
@@ -585,10 +636,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     batch.Count != batch.Records.Length || !batch.SourceTimestamp.HasValue ||
                     batch.SourceTimestamp.Value < since || !batch.TotalCount.HasValue || batch.TotalCount.Value < batch.Count)
                     return InvokeResult<ReplicationPreview>.FromError("Incomplete or mismatched date-driven DEV export.");
+                if (EntityBaseReplicationProvider.IsTracked(collection) && (batch.ScopedRecordIds == null ||
+                    batch.ScopedRecordIds.Distinct(StringComparer.Ordinal).Count() != batch.TotalCount ||
+                    batch.ScopedRecordIds.Any(String.IsNullOrWhiteSpace)))
+                    return InvokeResult<ReplicationPreview>.FromError("Invalid tracked DEV scope.");
                 var source = batch.Records.Select(x=>BsonDocument.Parse(x)).ToArray();
                 var ids = manifest.RecordIds.ToHashSet();
                 if (source.Any(x=>x["Organization"]["Id"] != Owner || !x["_id"].IsString ||
                     (ids.Count > 0 && !ids.Contains(x["_id"].AsString)) ||
+                    (batch.ScopedRecordIds != null && !batch.ScopedRecordIds.Contains(x["_id"].AsString)) ||
                     DateDrivenReplication.Timestamp(x) < since || DateDrivenReplication.Timestamp(x) >= batch.SourceTimestamp.Value) ||
                     source.Select(x=>x["_id"]).Distinct().Count()!=source.Length)
                     return InvokeResult<ReplicationPreview>.FromError("Invalid source identity or date window.");
@@ -607,9 +663,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     PotentialConflicts = Array.Empty<string>(),
                     DevRecordCount = batch.TotalCount,
                     SourceTimestamp = batch.SourceTimestamp,
-                    LiveRecordCount = provider == null
-                        ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
-                        : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct)
+                    MissingTrackedIds = batch.MissingTrackedIds,
+                    LiveRecordCount = provider is EntityBaseReplicationProvider trackedProvider && EntityBaseReplicationProvider.IsTracked(collection)
+                        ? await trackedProvider.CountIdsAsync(collection, Organization(Target), batch.ScopedRecordIds, ct)
+                        : provider == null
+                            ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
+                            : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct)
                 };
                 preview.Destination = provider == null ? "Local ApplicationData (signed DEV pull)" : provider is EntityBaseReplicationProvider ? "Local EntityBase (signed DEV pull)" : "Local product catalog (signed DEV pull)";
                 if (confirmation == null && recordCheck)
@@ -629,8 +688,10 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 preview.Comparison = applied;
                 preview.PreviewToken = null;
                 preview.LiveRecordCount = applied.Failed.Count == 0
-                    ? (provider == null ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
-                        : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct))
+                    ? (provider is EntityBaseReplicationProvider trackedDestination && EntityBaseReplicationProvider.IsTracked(collection)
+                        ? await trackedDestination.CountIdsAsync(collection, Organization(Target), batch.ScopedRecordIds, ct)
+                        : provider == null ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
+                            : await CountProviderScopeAsync(provider,collection,Organization(Target),manifest.RecordIds,ct))
                     : (int?)null;
                 manifest.DevRecordCount = preview.DevRecordCount;
                 manifest.LiveRecordCount = preview.LiveRecordCount;
@@ -685,6 +746,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public int? TotalCount { get; set; }
         public DateTimeOffset? SourceTimestamp { get; set; }
         public string[] Records { get; set; }
+        public string[] ScopedRecordIds { get; set; }
+        public string[] MissingTrackedIds { get; set; }
     }
 
     [ApiController, RequireSignedRequest]
@@ -721,6 +784,22 @@ namespace LagoVista.IoT.Web.Common.Controllers
             if (since.Value > until) return StatusCode(409, "Source clock precedes stored watermark.");
             var provider = registered.SingleOrDefault(p=>p.Handles(collection));
             if (CollectionReplicationController.ProviderScope(collection) && provider == null) return StatusCode(403);
+            if (provider is EntityBaseReplicationProvider tracked && EntityBaseReplicationProvider.IsTracked(collection))
+            {
+                // Read only the small indexed scope and date-selected entity documents; no root or media scan.
+                var inventory = await tracked.TrackedInventoryAsync(collection, org, recordIds, ct: ct);
+                var candidates = await tracked.TrackedInventoryAsync(collection, org, recordIds, since.Value, until, ct);
+                var scopeIds = inventory.Select(row => row["RecordId"].AsString).ToArray();
+                // A concurrent registration after inventory must be reflected in the count and scope.
+                scopeIds = scopeIds.Union(candidates.Select(row => row["RecordId"].AsString), StringComparer.Ordinal).ToArray();
+                var selected = await tracked.ReadTrackedRowsAsync(collection, org, candidates, ct);
+                var present = selected.Select(row => row["_id"].AsString).ToHashSet();
+                var missing = candidates.Select(row => row["RecordId"].AsString).Where(id => !present.Contains(id)).ToArray();
+                var settingsJson = new JsonWriterSettings { OutputMode = JsonOutputMode.CanonicalExtendedJson };
+                return Ok(new ReplicationBatch { Collection = collection, Owner = owner, Count = selected.Count,
+                    TotalCount = scopeIds.Length, ScopedRecordIds = scopeIds, MissingTrackedIds = missing,
+                    SourceTimestamp = until, Records = selected.Select(row => row.ToJson(settingsJson)).ToArray() });
+            }
             var filter = MongoApplicationDataReplication.Scope(owner,recordIds);
             var selectedProviderRows = provider != null && recordIds?.Length > 0
                 ? await provider.ReadIdsAsync(collection,org,recordIds,ct) : null;
