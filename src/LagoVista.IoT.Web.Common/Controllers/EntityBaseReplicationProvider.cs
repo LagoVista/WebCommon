@@ -106,7 +106,16 @@ namespace LagoVista.IoT.Web.Common.Controllers
             {
                 if (Sensitive(item.Name) || ContainsSensitive(item.Value))
                     throw new InvalidOperationException("EntityBase contains credential-bearing fields and requires a dedicated replication policy.");
-                result.Add(item.Name, item.Value.DeepClone());
+                // The Mongo LagoVistaIcon serializer reads legacy {Value: "..."} wrappers
+                // and writes strings. Compare that same logical value across environments.
+                var value = item.Value;
+                if (item.Name == "Icon" && value.IsBsonDocument && value.AsBsonDocument.ElementCount == 1)
+                {
+                    var icon = value.AsBsonDocument.GetValue("Value", value.AsBsonDocument.GetValue("value", BsonNull.Value));
+                    if (icon.IsString && !String.IsNullOrWhiteSpace(icon.AsString))
+                        value = icon;
+                }
+                result.Add(item.Name, value.DeepClone());
             }
             return result;
         }

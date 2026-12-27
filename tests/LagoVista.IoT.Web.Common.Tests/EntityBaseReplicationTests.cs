@@ -73,6 +73,32 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.AreEqual(0, preview.PotentialConflicts.Length);
         }
 
+        [DataTestMethod]
+        [DataRow("Value")]
+        [DataRow("value")]
+        public async Task LegacyIconWrapperIsEquivalentToCanonicalString(string wrapperKey)
+        {
+            var source = EntityBaseReplicationProvider.Envelope(
+                Row(Dev, true).Add("Icon", new BsonDocument(wrapperKey, "icon-ae-direction")), Dev);
+            var local = EntityBaseReplicationProvider.Envelope(
+                Row(Live, false).Add("Icon", "icon-ae-direction"), Live);
+            Assert.AreEqual("icon-ae-direction", source["Payload"]["Icon"].AsString);
+            var manifest = new CollectionReplicationManifest { CollectionName = Scope, Enabled = true };
+            var preview = await CollectionReplicationController.CompareAsync(
+                manifest, new[] { source }, new[] { local }, CancellationToken.None, Live, Dev, Provider());
+            CollectionAssert.AreEqual(new[] { Id }, preview.Comparison.Unchanged.ToArray());
+            Assert.AreEqual(0, preview.PotentialConflicts.Length);
+            var changed = EntityBaseReplicationProvider.Envelope(
+                Row(Dev, true).Add("Icon", new BsonDocument(wrapperKey, "icon-fo-gears-2")), Dev);
+            var changedPreview = await CollectionReplicationController.CompareAsync(
+                manifest, new[] { changed }, new[] { local }, CancellationToken.None, Live, Dev, Provider());
+            CollectionAssert.AreEqual(new[] { Id }, changedPreview.Comparison.Updated.ToArray());
+            CollectionAssert.AreEqual(new[] { Id }, changedPreview.PotentialConflicts);
+            var next = EntityBaseReplicationProvider.BuildDocument(changed, Row(Live, false), Owner, User, "test", "now");
+            Assert.AreEqual("icon-fo-gears-2", next["Icon"].AsString);
+            Assert.IsFalse(next["IsPublic"].AsBoolean);
+        }
+
         [TestMethod]
         public void UpdatePreservesVisibilityPromotionOwnershipAuditAndIdentity()
         {
