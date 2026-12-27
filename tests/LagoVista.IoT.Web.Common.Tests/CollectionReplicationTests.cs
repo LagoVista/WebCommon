@@ -150,9 +150,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             var journal=new Mock<IMongoCollection<BsonDocument>>();
             db.Setup(x=>x.GetCollection<BsonDocument>(manifest.CollectionName,It.IsAny<MongoCollectionSettings>())).Returns(records.Object);
             db.Setup(x=>x.GetCollection<BsonDocument>("CollectionReplicationRun",It.IsAny<MongoCollectionSettings>())).Returns(journal.Object);
-            records.Setup(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
-                It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()))
-                .Returns(()=>Task.FromResult(Rows(new BsonDocument("_id","fixture"),new BsonDocument("_id","other"))));
+            records.Setup(x=>x.CountDocumentsAsync(It.IsAny<FilterDefinition<BsonDocument>>(),It.IsAny<CountOptions>(),It.IsAny<CancellationToken>()))
+                .ReturnsAsync(1L);
             BsonDocument logged=null;
             journal.Setup(x=>x.InsertOneAsync(It.IsAny<BsonDocument>(),It.IsAny<InsertOneOptions>(),It.IsAny<CancellationToken>()))
                 .Callback<BsonDocument,InsertOneOptions,CancellationToken>((row,o,ct)=>logged=row).Returns(Task.CompletedTask);
@@ -174,8 +173,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.IsNull(run.LiveRecordCount);
             Assert.AreEqual(0,run.Created.Length);
             Assert.AreEqual(0,run.Updated.Length);
-            records.Verify(x=>x.FindAsync<BsonDocument>(It.IsAny<FilterDefinition<BsonDocument>>(),
-                It.IsAny<FindOptions<BsonDocument,BsonDocument>>(),It.IsAny<CancellationToken>()),Times.Once);
+            records.Verify(x=>x.CountDocumentsAsync(It.IsAny<FilterDefinition<BsonDocument>>(),It.IsAny<CountOptions>(),It.IsAny<CancellationToken>()),Times.Once);
             store.Verify(x=>x.UpdateAsync(manifest,It.IsAny<CancellationToken>()),Times.Once);
         }
 
@@ -209,6 +207,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             }
             Assert.AreEqual(path+"RegistryModelRecord",CollectionReplicationController.SignedExportPathAndQuery(new Uri(root,path+"RegistryModelRecord")));
             Assert.AreEqual(path+"2027%20Rates",CollectionReplicationController.SignedExportPathAndQuery(new Uri(root,path+"2027%20Rates")));
+            var windowUri=new Uri(root,path+Uri.EscapeDataString(scope)+"?since="+Uri.EscapeDataString("2026-12-27T13:44:53.006+00:00")+"&recordIds=fixture");
+            Assert.AreEqual(path+scope+windowUri.Query,CollectionReplicationController.SignedExportPathAndQuery(windowUri));
         }
 
         [TestMethod]

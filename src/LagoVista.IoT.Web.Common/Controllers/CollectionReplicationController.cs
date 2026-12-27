@@ -104,6 +104,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
     {
         public string PreviewToken { get; set; }
         public string ManifestVersion { get; set; }
+        public DateTimeOffset? SourceTimestamp { get; set; }
         public int? DevRecordCount { get; set; }
         public int? LiveRecordCount { get; set; }
         public string Destination { get; set; } = "Supplied DEV snapshot";
@@ -114,6 +115,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
     public sealed class RegistrySyncRun
     {
         public DateTime StartedUtc { get; set; }
+        public DateTime? SourceTimestamp { get; set; }
         public string Action { get; set; }
         public int? DevRecordCount { get; set; }
         public int? LiveRecordCount { get; set; }
@@ -130,6 +132,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             int? Count(string key) => row.GetValue(key,BsonNull.Value).IsInt32 ? row[key].AsInt32 : (int?)null;
             return new RegistrySyncRun {
                 StartedUtc = row["StartedUtc"].AsBsonDateTime.ToUniversalTime(),
+                SourceTimestamp = row.GetValue("SourceTimestamp", BsonNull.Value).IsBsonDateTime ? row["SourceTimestamp"].ToUniversalTime() : (DateTime?)null,
                 Action = row.GetValue("Action","Sync").AsString,
                 DevRecordCount = Count("DevRecordCount"), LiveRecordCount = Count("LiveRecordCount"),
                 PotentialConflicts = Ids("PotentialConflicts"),
@@ -544,10 +547,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var manifest = await Load(collection, ct);
             if (manifest == null || manifest.CollectionName != collection)
                 return InvokeResult<ReplicationPreview>.FromError("Matching manifest required.");
-            var inventory = await InventoryAsync(collection,ct);
-            if (!inventory.Successful) return InvokeResult<ReplicationPreview>.FromError("DEV inventory unavailable.");
-            var ids = manifest.RecordIds.ToHashSet();
-            var count = inventory.Result.Count(row=>ids.Count==0 || ids.Contains(BsonDocument.Parse(row)["_id"].AsString));
+            var provider = Provider(collection);
+            var count = provider == null
+                ? (int)await Database().GetCollection<BsonDocument>(collection).CountDocumentsAsync(
+                    MongoApplicationDataReplication.Scope(Owner,manifest.RecordIds),cancellationToken:ct)
+                : await provider.CountAsync(collection,Organization(Owner),ct);
             var preview = new ReplicationPreview { Destination="DEV inventory", DevRecordCount=count, PotentialConflicts=Array.Empty<string>() };
             await RecordCheckAsync(manifest,preview,"Inventory",ct);
             return InvokeResult<ReplicationPreview>.Create(preview);
@@ -571,6 +575,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var journal = Database().GetCollection<BsonDocument>("CollectionReplicationRun");
             await journal.InsertOneAsync(new BsonDocument("Organization",owner)
                 .Add("CollectionName",manifest.CollectionName).Add("StartedUtc",started).Add("Action",action)
+                .Add("SourceTimestamp", preview.SourceTimestamp.HasValue ? new BsonDateTime(preview.SourceTimestamp.Value.UtcDateTime) : (BsonValue)BsonNull.Value)
                 .Add("DevRecordCount",preview.DevRecordCount.HasValue ? new BsonInt32(preview.DevRecordCount.Value) : (BsonValue)BsonNull.Value)
                 .Add("LiveRecordCount",preview.LiveRecordCount.HasValue ? new BsonInt32(preview.LiveRecordCount.Value) : (BsonValue)BsonNull.Value)
                 .Add("Created",new BsonArray(comparison?.Created ?? new List<string>()))
@@ -627,6 +632,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     Comparison = DateDrivenReplication.Plan(collection,source,local),
                     PotentialConflicts = Array.Empty<string>(),
                     DevRecordCount = batch.TotalCount,
+                    SourceTimestamp = batch.SourceTimestamp,
                     LiveRecordCount = provider == null
                         ? (int)await db.GetCollection<BsonDocument>(collection).CountDocumentsAsync(filter,cancellationToken:ct)
                         : await provider.CountAsync(collection,Organization(Target),ct)
