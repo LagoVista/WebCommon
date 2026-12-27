@@ -303,7 +303,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 ContentType=response.Content.Headers.ContentType?.MediaType }};
         }
 
-        [McpEndpoint("replication-sample-index-prepare", FamilyId="sys",
+        [McpEndpoint("replication-sample-index-prepare", FamilyId="replication",
             Description="Explicit one-time index setup for the local ProducedArtifact sample replication scope. Creates a compound organization, SampleKind and LastUpdatedDate index only. No business-record writes, sync or watermark changes.")]
         [HttpPost("sample-index-prepare")]
         public async Task<InvokeResult<string>> PrepareSampleIndexAsync(CancellationToken ct=default)
@@ -314,7 +314,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<string>.Create(ProducedArtifactSampleSelection.IndexName);
         }
 
-        [McpEndpoint("replication-tracked-media-inventory", FamilyId="sys", DevOnly=true,
+        [McpEndpoint("replication-tracked-media-inventory", FamilyId="replication", DevOnly=true,
             Description="Read-only DEV inventory of committed objects referenced by tracked MediaResources. Reports counts, exact object sizes and missing source references; no bytes, bucket scans or writes.")]
         [HttpGet("tracked-media-inventory")]
         public async Task<InvokeResult<MediaTransferSummary>> TrackedMediaInventoryAsync(CancellationToken ct = default)
@@ -334,7 +334,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<MediaTransferSummary>.Create(result);
         }
 
-        [McpEndpoint("replication-tracked-media-verify", FamilyId="sys", DevOnly=true,
+        [McpEndpoint("replication-tracked-media-verify", FamilyId="replication", DevOnly=true,
             Description="Read-only DEV verification of one exact committed object belonging to a tracked MediaResource. Checks stored size, bytes and checksum, and reports diagnostic reason or content-type fallback. No bytes, URLs or writes.")]
         [HttpGet("tracked-media-verify")]
         public async Task<InvokeResult<MediaSourceVerificationResult>> VerifyTrackedMediaAsync(string resourceId,string key,CancellationToken ct=default)
@@ -364,7 +364,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<MediaSourceVerificationResult>.Create(result);
         }
 
-        [McpEndpoint("replication-collections", FamilyId="sys", Description="Discover eligible DEV ApplicationData collection names for manifest approval. No record data or writes.")]
+        [McpEndpoint("replication-collections", FamilyId="replication", Description="Discover eligible DEV ApplicationData collection names for manifest approval. No record data or writes.")]
         [HttpGet("collections")]
         public async Task<InvokeResult<string[]>> CollectionsAsync(CancellationToken ct = default)
         {
@@ -444,7 +444,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<RegistrySyncHistory>.Create(history);
         }
 
-        [McpEndpoint("replication-manifest-list", FamilyId="sys", Description="List saved local ApplicationData manifests and sync status.")]
+        [McpEndpoint("replication-manifest-list", FamilyId="replication", Description="List saved local ApplicationData manifests and sync status.")]
         [HttpGet("manifests")]
         public async Task<InvokeResult<List<CollectionReplicationManifest>>> ListAsync(CancellationToken ct = default)
         {
@@ -478,7 +478,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<List<CollectionReplicationManifest>>.Create(items);
         }
 
-        [McpEndpoint("replication-manifest-save", FamilyId="sys", Description="Create or update one local manifest using a name from replication-collections. Enabling the LIVE manifest approves manual replication. Supply explicit recordIds (empty for all scoped records) and enabled. All fields replicate. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
+        [McpEndpoint("replication-manifest-save", FamilyId="replication", Description="Create or update one local manifest using a name from replication-collections. Enabling the LIVE manifest approves manual replication. Supply explicit recordIds (empty for all scoped records) and enabled. All fields replicate. Updates require expectedVersion from ETag. ResetLastSyncDate forces full resync. No data replication.")]
         [HttpPost("manifests")]
         public async Task<InvokeResult<CollectionReplicationManifest>> SaveAsync([FromBody] ReplicationSettingsInput input, CancellationToken ct = default)
         {
@@ -524,12 +524,12 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         // The legacy raw client export is retired; full business records (which may
         // contain environment credentials until migrated) travel only over the signed peer route.
-        [McpEndpoint("replication-source-read", FamilyId="sys", DevOnly=true, Description="Legacy raw export is retired. Use source inventory or signed pull preview; complete record export is server-to-server only.")]
+        [McpEndpoint("replication-source-read", FamilyId="replication", DevOnly=true, Description="Legacy raw export is retired. Use source inventory or signed pull preview; complete record export is server-to-server only.")]
         [HttpGet("source/{collection}")]
         public Task<InvokeResult<string[]>> ReadAsync([FromRoute] string collection, [FromQuery] DateTimeOffset? lastUpdatedDate = null, CancellationToken ct = default) =>
             Task.FromResult(InvokeResult<string[]>.FromError("Full records are exported only by signed server-to-server replication. Use source inventory or signed pull preview."));
 
-        [McpEndpoint("replication-source-inventory", FamilyId="sys", DevOnly=true, Description="Full scoped DEV ID and LastUpdatedDate inventory. Never filtered by the sync watermark.")]
+        [McpEndpoint("replication-source-inventory", FamilyId="replication", DevOnly=true, Description="Full scoped DEV ID and LastUpdatedDate inventory. Never filtered by the sync watermark.")]
         [HttpGet("inventory/{collection}")]
         public async Task<InvokeResult<string[]>> InventoryAsync([FromRoute] string collection, CancellationToken ct = default)
         {
@@ -550,7 +550,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<string[]>.Create(rows.Select(row => row.ToJson()).ToArray());
         }
 
-        [McpEndpoint("replication-tracked-bootstrap", FamilyId="sys", DevOnly=true,
+        [McpEndpoint("replication-tracked-bootstrap", FamilyId="replication", DevOnly=true,
             Description="Explicit DEV-only tracking index bootstrap or repair for a selected existing EntityBase or product-catalog root scope. Writes tracking records only; returns selected IDs and missing references, never raw business records or media bytes.")]
         [HttpPost("tracked-bootstrap")]
         public async Task<InvokeResult<MediaTrackingResult>> BootstrapTrackedAsync([FromBody] TrackedReplicationBootstrapInput input, CancellationToken ct = default)
@@ -582,7 +582,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<MediaTrackingResult>.Create(result);
         }
 
-        [McpEndpoint("replication-preview", FamilyId="sys", DevOnly=true, Description="Compare enabled manifest to a complete supplied DEV snapshot (destinationJson array of BSON JSON strings with DEV ownership, [] for empty). No writes or watermark changes. Selection is based on LastUpdatedDate.")]
+        [McpEndpoint("replication-preview", FamilyId="replication", DevOnly=true, Description="Compare enabled manifest to a complete supplied DEV snapshot (destinationJson array of BSON JSON strings with DEV ownership, [] for empty). No writes or watermark changes. Selection is based on LastUpdatedDate.")]
         [HttpPost("preview")]
         public async Task<InvokeResult<ReplicationPreview>> PreviewAsync([FromBody] ReplicationPreviewInput input, CancellationToken ct = default)
         {
@@ -611,7 +611,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<ReplicationPreview>.Create(await CompareAsync(manifest, source, destination, ct, Owner, Owner, provider));
         }
 
-        [McpEndpoint("replication-destination-preview", FamilyId="sys",
+        [McpEndpoint("replication-destination-preview", FamilyId="replication",
             Description="Read-only full collection comparison. Supply complete DEV replication-source-read JSON strings and the scoped source inventory count. Compares with configured local Software Logistics records, returns only IDs. Never use incremental input.")]
         [HttpPost("destination-preview")]
         public async Task<InvokeResult<ReplicationPreview>> DestinationPreviewAsync([FromBody] DestinationPreviewInput input, CancellationToken ct = default)
@@ -645,7 +645,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         private static readonly HttpClient Client = new HttpClient(new HttpClientHandler { AllowAutoRedirect=false });
 
-        [McpEndpoint("replication-pull-preview", FamilyId="sys", Description="Coordinator only. Pull DEV records updated since the manifest watermark. Returns IDs only. No writes.")]
+        [McpEndpoint("replication-pull-preview", FamilyId="replication", Description="Coordinator only. Pull DEV records updated since the manifest watermark. Returns IDs only. No writes.")]
         [HttpGet("pull-preview/{collection}")]
         public async Task<InvokeResult<ReplicationPreview>> PullAsync([FromRoute] string collection,
             CancellationToken ct = default)
@@ -653,7 +653,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return await PullCoreAsync(collection, null, ct);
         }
 
-        [McpEndpoint("replication-manual-sync", FamilyId="sys", Description="Coordinator only. Execute one explicitly confirmed saved manifest using the preview token and manifest version. Writes destination records; requires operator approval.")]
+        [McpEndpoint("replication-manual-sync", FamilyId="replication", Description="Coordinator only. Execute one explicitly confirmed saved manifest using the preview token and manifest version. Writes destination records; requires operator approval.")]
         [HttpPost("sync/{collection}")]
         public async Task<InvokeResult<ReplicationPreview>> SyncAsync([FromRoute] string collection, [FromBody] SyncConfirmation confirmation, CancellationToken ct = default)
         {

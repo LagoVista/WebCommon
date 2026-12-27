@@ -273,7 +273,9 @@ namespace LagoVista.IoT.Web.Common.Tests
             var count = 0;
             foreach (var method in type.GetMethods(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.DeclaredOnly))
             {
-                if (!Attribute.IsDefined(method, typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute))) continue;
+                var marker = (LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute)Attribute.GetCustomAttribute(method, typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute));
+                if (marker == null) continue;
+                Assert.AreEqual("replication", marker.FamilyId, method.Name);
                 count++;
                 foreach (var parameter in method.GetParameters())
                     Assert.IsFalse(parameter.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), true));
