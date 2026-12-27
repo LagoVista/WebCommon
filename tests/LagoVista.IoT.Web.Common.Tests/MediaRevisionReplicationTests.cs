@@ -174,6 +174,7 @@ namespace LagoVista.IoT.Web.Common.Tests
             var result=await plan.ApplyAsync(files.Object,(item,bytes,ct)=>throw new AssertFailedException("Existing objects must not be downloaded."),
                 provider.Object,EntityHeader.Create(Target,"target"),EntityHeader.Create("user","user"),rows,Array.Empty<BsonDocument>(),default);
             Assert.IsTrue(result.Failed.ContainsKey("bad"));
+            Assert.AreEqual(1,plan.Summary.Conflicts);
             Assert.IsFalse(result.Failed.ContainsKey("good"));
             Assert.AreEqual(0,plan.Summary.Copied);
             Assert.AreEqual(1,plan.Summary.AlreadyIdentical);
@@ -199,6 +200,62 @@ namespace LagoVista.IoT.Web.Common.Tests
             await retry.TransferAsync(files.Object,(item,bytes,ct)=>throw new AssertFailedException("Retry must not retransmit bytes."),default);
             Assert.AreEqual(1,retry.Summary.AlreadyIdentical);
             files.Verify(x=>x.AddFileAsync(bucket,"same",It.IsAny<byte[]>(),"image/png",null,true),Times.Once);
+        }
+
+        [TestMethod]
+        public void CurrentLegacyFallbackUsesRevisionFingerprintAndBrokenRetainedRevisionFails()
+        {
+            var current=Revision("current","");
+            var row=Row("fallback",new BsonDocument("CurrentRevision","current").Add("StorageReferenceName","root")
+                .Add("ContentSha256","stale-root").Add("History",new BsonArray { current }));
+            var selected=MediaRevisionReplication.Select(row);
+            Assert.IsNull(selected.Error);
+            Assert.AreEqual(Hash,selected.Objects.Single().ExpectedSha256);
+            row["Payload"]["History"].AsBsonArray.Add(Revision("older",""));
+            Assert.IsNotNull(MediaRevisionReplication.Select(row).Error);
+        }
+
+        [TestMethod]
+        public async Task PartialResourceCopyIsRetainedButMetadataWaitsForRetry()
+        {
+            var row=Row("resource",new BsonDocument("CurrentRevision","current").Add("History",
+                new BsonArray {Revision("current","a",thumbnail:"b")}));
+            var record=Described(row);
+            var bucket=MediaRevisionReplication.Bucket(Target);
+            var stats=new Mock<IS3AdminRepo>(MockBehavior.Strict);
+            stats.SetupSequence(x=>x.GetObjectOrNullAsync(bucket,"a",It.IsAny<CancellationToken>()))
+                .ReturnsAsync((S3AdminObjectInfo)null).ReturnsAsync(Stat("a"));
+            stats.Setup(x=>x.GetObjectOrNullAsync(bucket,"b",It.IsAny<CancellationToken>()))
+                .ReturnsAsync((S3AdminObjectInfo)null);
+            var files=new Mock<ICloudFileStorageClient>(MockBehavior.Strict);
+            foreach (var key in new[]{"a","b"})
+            {
+                files.Setup(x=>x.AddFileAsync(bucket,key,It.IsAny<byte[]>(),"image/png",null,true))
+                    .ReturnsAsync(InvokeResult<Uri>.Create(new Uri("https://example.com/stored")));
+                files.Setup(x=>x.ReadExistingFileAsync(bucket,key)).ReturnsAsync(InvokeResult<byte[]>.Create(Bytes));
+            }
+            var provider=new Mock<ICollectionReplicationProvider>(MockBehavior.Strict);
+            provider.Setup(x=>x.ApplyAsync(MediaRevisionReplication.Scope,It.IsAny<EntityHeader>(),It.IsAny<EntityHeader>(),
+                It.IsAny<IReadOnlyList<BsonDocument>>(),It.IsAny<IReadOnlyList<BsonDocument>>(),It.IsAny<ApplicationDataReplicationResult>(),It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new ApplicationDataReplicationResult());
+            var target=EntityHeader.Create(Target,"target");
+            var user=EntityHeader.Create("user","user");
+            var plan=await MediaRevisionReplication.PreviewAsync(new[]{record},Target,stats.Object,default);
+            var failed=await plan.ApplyAsync(files.Object,(item,bytes,ct)=>item.Key=="b"
+                ? throw new InvalidOperationException("Source thumbnail unavailable.") : Task.FromResult(Download(item,bytes)),
+                provider.Object,target,user,new[]{row},Array.Empty<BsonDocument>(),default);
+            Assert.AreEqual(1,plan.Summary.Copied);
+            Assert.IsTrue(failed.Failed.ContainsKey("resource"));
+            provider.VerifyNoOtherCalls();
+
+            var retry=await MediaRevisionReplication.PreviewAsync(new[]{record},Target,stats.Object,default);
+            var applied=await retry.ApplyAsync(files.Object,(item,bytes,ct)=>{
+                Assert.AreEqual("b",item.Key); Assert.IsTrue(bytes); return Task.FromResult(Download(item,bytes));
+            },provider.Object,target,user,new[]{row},Array.Empty<BsonDocument>(),default);
+            Assert.AreEqual(1,retry.Summary.Copied);
+            Assert.AreEqual(1,retry.Summary.AlreadyIdentical);
+            Assert.AreEqual(0,applied.Failed.Count);
+            files.Verify(x=>x.AddFileAsync(bucket,"a",It.IsAny<byte[]>(),"image/png",null,true),Times.Once);
         }
 
         [TestMethod]

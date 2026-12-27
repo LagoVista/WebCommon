@@ -142,25 +142,33 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     objects.Add(key,item);
                 }
 
-                foreach (var revision in committed)
-                {
-                    var rev = Str(revision,"Id");
-                    var key = Key(Str(revision,"StorageReferenceName"));
-                    var thumbnail = Key(Str(revision,"ThumbnailStorageReferenceName"));
-                    Add(key,rev,"content",Size(revision),Str(revision,"ContentSha256"),Str(revision,"MimeType") ?? mime);
-                    Add(thumbnail,rev,"thumbnail",null,null,null);
-                }
-
-                // Root aliases often repeat the current revision. Historical content uses its own
-                // fingerprint; a root-level hash may otherwise refer to the wrong revision.
                 var ignored = history.Except(committed).SelectMany(x=>new[]{
                     Key(Str(x,"StorageReferenceName")),Key(Str(x,"ThumbnailStorageReferenceName"))}).Where(x=>x!=null).ToHashSet(StringComparer.Ordinal);
                 var rootKey = Key(Str(doc,"StorageReferenceName"));
                 var rootThumb = Key(Str(doc,"ThumbnailStorageReferenceName"));
                 var rootIsCurrent = currentRow == null || String.IsNullOrWhiteSpace(Str(currentRow,"StorageReferenceName"));
+                foreach (var revision in committed)
+                {
+                    var rev = Str(revision,"Id");
+                    var key = Key(Str(revision,"StorageReferenceName"));
+                    var thumbnail = Key(Str(revision,"ThumbnailStorageReferenceName"));
+                    // A committed revision explicitly describing bytes must have its own key,
+                    // or be the current legacy revision backed by the root key. Never silently
+                    // drop a broken retained revision from an otherwise complete document.
+                    if (String.IsNullOrWhiteSpace(key) &&
+                        (Size(revision).GetValueOrDefault()>0 || !String.IsNullOrWhiteSpace(Str(revision,"ContentSha256"))) &&
+                        !(ReferenceEquals(revision,currentRow) && !String.IsNullOrWhiteSpace(rootKey) && !ignored.Contains(rootKey)))
+                        throw new InvalidOperationException("Committed revision " + rev + " has no storage reference.");
+                    Add(key,rev,"content",Size(revision),Str(revision,"ContentSha256"),Str(revision,"MimeType") ?? mime);
+                    Add(thumbnail,rev,"thumbnail",null,null,null);
+                }
+
+                // Root aliases often repeat the current revision. Historical content uses its own
+                // fingerprint; prefer a current legacy revision's hash to potentially stale root metadata.
                 if (rootKey != null && !ignored.Contains(rootKey) && !objects.ContainsKey(rootKey))
-                    Add(rootKey,rootIsCurrent ? current : "legacy","content",rootIsCurrent ? Size(doc) : null,
-                        rootIsCurrent ? Str(doc,"ContentSha256") : null,mime);
+                    Add(rootKey,rootIsCurrent ? current : "legacy","content",
+                        rootIsCurrent ? (currentRow==null ? Size(doc) : Size(currentRow) ?? Size(doc)) : null,
+                        rootIsCurrent ? (currentRow==null ? Str(doc,"ContentSha256") : Str(currentRow,"ContentSha256") ?? Str(doc,"ContentSha256")) : null,mime);
                 if (rootThumb != null && !ignored.Contains(rootThumb) && !objects.ContainsKey(rootThumb))
                     Add(rootThumb,current,"thumbnail",null,null,null);
 
@@ -317,6 +325,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
         }
     }
 
+    internal sealed class ImmutableMediaConflictException : InvalidOperationException
+    {
+        public ImmutableMediaConflictException(string message) : base(message) { }
+    }
+
     public sealed class MediaTransferPlan
     {
         private readonly MediaRevisionRecord[] _records;
@@ -338,6 +351,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             CancellationToken ct)
         {
             var verified=new Dictionary<string,MediaObjectFingerprint>(StringComparer.Ordinal);
+            var conflicts=new HashSet<string>(StringComparer.Ordinal);
             var bucket=MediaRevisionReplication.Bucket(_target);
             foreach (var record in _records)
             {
@@ -355,7 +369,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                                 new MediaObjectFingerprint { ResourceId=item.ResourceId,Key=item.Key,Size=item.SourceSize.Value,Sha256=item.ExpectedSha256 };
                             if (!MediaRevisionReplication.Matches(item,expected) || prior.Size!=expected.Size ||
                                 !String.Equals(prior.Sha256,expected.Sha256,StringComparison.OrdinalIgnoreCase))
-                                throw new InvalidOperationException("Shared immutable key conflicts with verified content.");
+                                throw new ImmutableMediaConflictException("Shared immutable key conflicts with verified content.");
                             continue;
                         }
                         if (!TargetObjects.TryGetValue(item.Key,out var target))
@@ -396,6 +410,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     catch (Exception ex)
                     {
                         // Avoid leaking provider exceptions containing URLs or sensitive request data.
+                        if (ex is ImmutableMediaConflictException && conflicts.Add(item.Key)) Summary.Conflicts++;
                         Summary.Failed[record.ResourceId]=MediaRevisionReplication.Failure(item,
                             ex is InvalidOperationException ? ex.Message : "Transfer failed: " + ex.GetType().Name);
                         break;
@@ -429,7 +444,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 throw new InvalidOperationException("Destination object could not be verified.");
             if (existing.Result.LongLength!=expected.Size ||
                 !String.Equals(MediaRevisionReplication.Digest(existing.Result),expected.Sha256,StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("Destination immutable key contains different content.");
+                throw new ImmutableMediaConflictException("Destination immutable key contains different content.");
         }
     }
 }
