@@ -166,7 +166,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             var result=rows.Select(row=>ReplicationReconciliation.Identity(row,type)).ToArray();
             if (!source && !IsTracked(scope) && _types.Value.TryGetValue(type,out var entityType))
             {
-                var metadata=entityType.GetTypeInfo().GetCustomAttribute<LagoVista.Core.Attributes.EntityDescriptionAttribute>();
+                var metadata=entityType.GetTypeInfo().GetCustomAttribute<global::LagoVista.Core.Attributes.EntityDescriptionAttribute>();
                 foreach (var row in result)
                 {
                     row.ReviewUrl=ReplicationReconciliation.NativeUrl(metadata?.EditUIUrl,row.Id,false);
