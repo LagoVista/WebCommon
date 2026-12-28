@@ -40,6 +40,13 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return InvokeResult<List<ConnectionProviderSummary>>.Create(await manager.ListAsync());
         }
 
+        [HttpGet("/api/platform/connection-providers/types")]
+        public ActionResult<InvokeResult<List<ConnectionProviderType>>> ListConnectorTypes()
+        {
+            if (!IsSystemOwner()) return Forbid();
+            return InvokeResult<List<ConnectionProviderType>>.Create(manager.ListConnectorTypes());
+        }
+
         [HttpPut("/api/platform/connection-providers")]
         public async Task<ActionResult<InvokeResult<ConnectionProviderSummary>>> SaveAsync([FromBody] ConnectionProviderInput input)
         {
