@@ -18,7 +18,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 {
     // The manifest chooses a platform definition type, not a database, tenant or arbitrary query.
     // Complete source documents are copied; only destination ownership and audit users are mapped.
-    public sealed class EntityBaseReplicationProvider : ICollectionReplicationProvider
+    public sealed class EntityBaseReplicationProvider : ICollectionReplicationProvider, ICollectionReplicationInventoryProvider
     {
         public const string Prefix = "entity-base:";
         public const string TrackedPrefix = "tracked-entity-base:";
@@ -145,6 +145,36 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return new BsonDocument("_id", row["_id"]).Add("Organization", new BsonDocument("Id", organizationId))
                 .Add("EntityType", row["EntityType"]).Add("Payload", payload)
                 .Add("LastUpdatedDate", row.GetValue("LastUpdatedDate", BsonNull.Value));
+        }
+
+        public async Task<ReplicationIdentity[]> InventoryAsync(string scope, EntityHeader organization,
+            string[] ids, bool source, CancellationToken ct)
+        {
+            if (ids!=null && ids.Length==0) return Array.Empty<ReplicationIdentity>();
+            IReadOnlyList<BsonDocument> tracked=null;
+            if (source && IsTracked(scope))
+            {
+                tracked=await TrackedInventoryAsync(scope,organization,ids,ct:ct);
+                ids=tracked.Select(x=>x["RecordId"].AsString).ToArray();
+                if (ids.Length==0) return Array.Empty<ReplicationIdentity>();
+            }
+            var type=TypeName(scope);
+            var rows=await Documents(scope).Find(ReplicationReconciliation.Restrict(ScopeFilter(type,organization.Id),ids))
+                .Project<BsonDocument>(ReplicationReconciliation.Projection()).ToListAsync(ct);
+            if (tracked!=null && rows.Count!=tracked.Count)
+                throw new InvalidOperationException("A tracked source record is missing; inventory is incomplete.");
+            var result=rows.Select(row=>ReplicationReconciliation.Identity(row,type)).ToArray();
+            if (!source && !IsTracked(scope) && _types.Value.TryGetValue(type,out var entityType))
+            {
+                var metadata=entityType.GetTypeInfo().GetCustomAttribute<LagoVista.Core.Attributes.EntityDescriptionAttribute>();
+                foreach (var row in result)
+                {
+                    row.ReviewUrl=ReplicationReconciliation.NativeUrl(metadata?.EditUIUrl,row.Id,false);
+                    if (ReplicationReconciliation.ReviewedDeleteType(type))
+                        row.DeleteUrl=ReplicationReconciliation.NativeUrl(metadata?.DeleteUrl,row.Id,true);
+                }
+            }
+            return result;
         }
 
         public async Task<IReadOnlyList<BsonDocument>> ReadAsync(string scope, EntityHeader organization, bool source, CancellationToken ct)

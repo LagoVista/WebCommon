@@ -280,7 +280,7 @@ namespace LagoVista.IoT.Web.Common.Tests
                 foreach (var parameter in method.GetParameters())
                     Assert.IsFalse(parameter.IsDefined(typeof(Microsoft.AspNetCore.Mvc.FromServicesAttribute), true));
             }
-            Assert.AreEqual(13, count);
+            Assert.AreEqual(14, count);
             var indexPrepare=type.GetMethod(nameof(CollectionReplicationController.PrepareSampleIndexAsync));
             Assert.IsTrue(Attribute.IsDefined(indexPrepare,typeof(LagoVista.IoT.Web.Common.Attributes.McpEndpointAttribute)));
             Assert.IsTrue(Attribute.IsDefined(indexPrepare,typeof(Microsoft.AspNetCore.Mvc.HttpPostAttribute)));

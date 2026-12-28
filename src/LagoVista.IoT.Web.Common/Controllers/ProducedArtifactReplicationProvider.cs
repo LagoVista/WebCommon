@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 namespace LagoVista.IoT.Web.Common.Controllers
 {
     // SampleKind is the scope, not an eligibility restriction on the raw collection.
-    public sealed class ProducedArtifactReplicationProvider : ICollectionReplicationProvider
+    public sealed class ProducedArtifactReplicationProvider : ICollectionReplicationProvider, ICollectionReplicationInventoryProvider
     {
         public const string Scope = ProducedArtifactSampleSelection.ScopeName;
         private readonly IMongoCollection<BsonDocument> _documents;
@@ -36,6 +36,15 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
         public Task EnsureIndexAsync(CancellationToken ct) =>
             ProducedArtifactSampleSelection.EnsureIndexAsync(_documents, ct);
+
+        public async Task<ReplicationIdentity[]> InventoryAsync(string scope, EntityHeader organization,
+            string[] ids, bool source, CancellationToken ct)
+        {
+            if (ids!=null && ids.Length==0) return Array.Empty<ReplicationIdentity>();
+            var rows=await _documents.Find(ProducedArtifactSampleSelection.Scope(organization.Id,ids))
+                .Project<BsonDocument>(ReplicationReconciliation.Projection()).ToListAsync(ct);
+            return rows.Select(row=>ReplicationReconciliation.Identity(row,"ProducedArtifact")).ToArray();
+        }
 
         public async Task<IReadOnlyList<BsonDocument>> ReadAsync(string scope, EntityHeader organization, bool source, CancellationToken ct) =>
             await _documents.Find(ProducedArtifactSampleSelection.Scope(organization.Id)).ToListAsync(ct);

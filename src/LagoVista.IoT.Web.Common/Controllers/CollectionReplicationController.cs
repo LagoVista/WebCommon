@@ -166,7 +166,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
 
     [Authorize, SystemAdmin, ApiController]
     [Route("api/sysadmin/collection-replication")]
-    public class CollectionReplicationController : LagoVistaBaseController
+    public partial class CollectionReplicationController : LagoVistaBaseController
     {
         private readonly IConfiguration _config;
         private string Owner => _config["DefinitionRelease:DevOrganizationId"];
@@ -695,13 +695,16 @@ namespace LagoVista.IoT.Web.Common.Controllers
             preview.ManifestVersion = manifest.ETag;
         }
 
-        private async Task JournalAsync(CollectionReplicationManifest manifest, ReplicationPreview preview, string action, DateTime started, CancellationToken ct)
+        private async Task JournalAsync(CollectionReplicationManifest manifest, ReplicationPreview preview, string action, DateTime started, CancellationToken ct, string remediationId = null, string remediationToken = null)
         {
             var comparison = preview.Comparison;
             var owner = new BsonDocument("Id",Target).Add("Text",manifest.Organization.Text);
             var journal = Database().GetCollection<BsonDocument>("CollectionReplicationRun");
             await journal.InsertOneAsync(new BsonDocument("Organization",owner)
                 .Add("CollectionName",manifest.CollectionName).Add("StartedUtc",started).Add("Action",action)
+                .Add("RemediationId",remediationId==null ? (BsonValue)BsonNull.Value : new BsonString(remediationId))
+                .Add("RemediationToken",remediationToken==null ? (BsonValue)BsonNull.Value : new BsonString(remediationToken))
+                .Add("OperatorId",remediationId==null ? (BsonValue)BsonNull.Value : new BsonString(UserEntityHeader.Id))
                 .Add("SourceTimestamp", preview.SourceTimestamp.HasValue ? new BsonDateTime(preview.SourceTimestamp.Value.UtcDateTime) : (BsonValue)BsonNull.Value)
                 .Add("DevRecordCount",preview.DevRecordCount.HasValue ? new BsonInt32(preview.DevRecordCount.Value) : (BsonValue)BsonNull.Value)
                 .Add("LiveRecordCount",preview.LiveRecordCount.HasValue ? new BsonInt32(preview.LiveRecordCount.Value) : (BsonValue)BsonNull.Value)
@@ -874,7 +877,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
     }
 
     [ApiController, RequireSignedRequest]
-    public sealed class CollectionReplicationExportController : ControllerBase
+    public sealed partial class CollectionReplicationExportController : ControllerBase
     {
         [HttpGet("api/collection-replication/export/{collection}")]
         public async Task<IActionResult> ExportAsync(string collection, [FromServices] IConfiguration config,
