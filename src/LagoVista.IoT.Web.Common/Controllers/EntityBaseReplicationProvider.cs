@@ -147,6 +147,16 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 .Add("LastUpdatedDate", row.GetValue("LastUpdatedDate", BsonNull.Value));
         }
 
+        // Compare active managed definitions, not retained tombstones. The ordinary
+        // replication and tracked/additive membership scopes remain unchanged.
+        public BsonDocument InventoryScopeFilter(string scope, string owner, string[] ids)
+        {
+            var filter=ScopeFilter(TypeName(scope),owner);
+            if (!IsTracked(scope))
+                filter.Add("IsDeleted",new BsonDocument("$ne",true));
+            return ReplicationReconciliation.Restrict(filter,ids);
+        }
+
         public async Task<ReplicationIdentity[]> InventoryAsync(string scope, EntityHeader organization,
             string[] ids, bool source, CancellationToken ct)
         {
@@ -159,7 +169,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 if (ids.Length==0) return Array.Empty<ReplicationIdentity>();
             }
             var type=TypeName(scope);
-            var rows=await Documents(scope).Find(ReplicationReconciliation.Restrict(ScopeFilter(type,organization.Id),ids))
+            var rows=await Documents(scope).Find(InventoryScopeFilter(scope,organization.Id,ids))
                 .Project<BsonDocument>(ReplicationReconciliation.Projection()).ToListAsync(ct);
             if (tracked!=null && rows.Count!=tracked.Count)
                 throw new InvalidOperationException("A tracked source record is missing; inventory is incomplete.");

@@ -60,6 +60,38 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
+        public void ReconciliationExcludesSoftDeletedManagedDefinitionsOnBothSidesOnly()
+        {
+            var provider=Provider();
+            foreach(var owner in new[]{Dev,Live})
+            {
+                var filter=provider.InventoryScopeFilter(Scope,owner,null);
+                Assert.AreEqual(owner,filter["OwnerOrganization.Id"].AsString);
+                Assert.AreEqual(Type,filter["EntityType"].AsString);
+                // $ne true includes false, null and missing legacy flags and excludes tombstones.
+                Assert.AreEqual(new BsonDocument("$ne",true),filter["IsDeleted"].AsBsonDocument);
+                var one=provider.InventoryScopeFilter(Scope,owner,new[]{Id});
+                Assert.IsTrue(one.ToJson().Contains(Id));
+                Assert.IsTrue(one.ToJson().Contains("IsDeleted"));
+                Assert.IsFalse(provider.InventoryScopeFilter("tracked-entity-base:MediaResource",owner,null).Contains("IsDeleted"));
+                Assert.IsFalse(EntityBaseReplicationProvider.ScopeFilter(Type,owner).Contains("IsDeleted"));
+            }
+
+            var row=new ReplicationIdentity { Id=Id,DeleteUrl="/api/department/"+Id };
+            var before=ReplicationReconciliation.Compare(Scope,"etag",DateTimeOffset.UtcNow,
+                Array.Empty<ReplicationIdentity>(),new[]{row},null);
+            var confirmation=new ReplicationRemediationInput {
+                RecordId=Id,ExpectedVersion=before.ManifestVersion,PreviewToken=before.PreviewToken };
+            Assert.IsNotNull(ReplicationReconciliation.ConfirmRemoval(before,confirmation));
+            // Once the native deletion sets the flag, the active inventory has no row:
+            // reconciliation verifies the removal and cannot authorize a second delete.
+            var after=ReplicationReconciliation.Compare(Scope,"etag",DateTimeOffset.UtcNow,
+                Array.Empty<ReplicationIdentity>(),Array.Empty<ReplicationIdentity>(),null);
+            Assert.IsTrue(after.IdentityParity);
+            Assert.IsNull(ReplicationReconciliation.ConfirmRemoval(after,confirmation));
+        }
+
+        [TestMethod]
         public async Task DateOnlySelectionDoesNotCompareVisibilityAuditOrIcon()
         {
             var source=EntityBaseReplicationProvider.Envelope(Row(Dev,true).Add("Icon",new BsonDocument("Value","icon-ae-direction")),Dev);
