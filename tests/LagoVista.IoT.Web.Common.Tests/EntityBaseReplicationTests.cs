@@ -121,6 +121,32 @@ namespace LagoVista.IoT.Web.Common.Tests
         }
 
         [TestMethod]
+        public void AgentContextRetiredCredentialsNeverCrossReplicationBoundary()
+        {
+            var fields = new[] { "AzureApiToken", "AzureApiTokenSecretId", "VectorDatabaseApiKey",
+                "VectorDatabaseApiKeySecretId", "azureApiTokenSecretId" };
+            var row = Row(Dev, true);
+            row["EntityType"] = "AgentContext";
+            foreach (var field in fields) row[field] = "fixture-only";
+
+            var envelope = EntityBaseReplicationProvider.Envelope(row, Dev);
+            var oldEnvelope = (BsonDocument)envelope.DeepClone();
+            oldEnvelope["Payload"] = row.DeepClone();
+            foreach (var field in fields)
+            {
+                Assert.IsFalse(envelope["Payload"].AsBsonDocument.Contains(field), field);
+                Assert.IsTrue(row.Contains(field), field);
+            }
+            foreach (var source in new[] { envelope, oldEnvelope })
+            {
+                var copy = EntityBaseReplicationProvider.BuildDocument(source, null, Owner, User, "test", null);
+                foreach (var field in fields) Assert.IsFalse(copy.Contains(field), field);
+                Assert.AreEqual(row["Instructions"], copy["Instructions"]);
+                Assert.AreEqual(row["Key"], copy["Key"]);
+            }
+        }
+
+        [TestMethod]
         public void ConnectionProviderExportAndReplicationKeepCredentialsLocal()
         {
             var row = Row(Dev, true).Add("SecretId", "source-secret-id").Add("IsConfigured", true);

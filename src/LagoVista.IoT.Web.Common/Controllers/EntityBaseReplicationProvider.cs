@@ -133,9 +133,23 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 .Distinct(StringComparer.Ordinal).OrderBy(t => t, StringComparer.Ordinal).ToArray();
         }
 
+        // AgentContext's four retired credential fields must never cross environments,
+        // including legacy raw BSON that predates the current model.
+        private static void RemoveRetiredAgentContextCredentials(BsonDocument document)
+        {
+            if (document.GetValue("EntityType", BsonNull.Value) != "AgentContext") return;
+            foreach (var name in document.Names.Where(name =>
+                String.Equals(name, "AzureApiToken", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "AzureApiTokenSecretId", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "VectorDatabaseApiKey", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "VectorDatabaseApiKeySecretId", StringComparison.OrdinalIgnoreCase)).ToArray())
+                document.Remove(name);
+        }
+
         public static BsonDocument Envelope(BsonDocument row, string organizationId)
         {
             var payload = (BsonDocument)row.DeepClone();
+            RemoveRetiredAgentContextCredentials(payload);
             // The CP credential reference and flag are local even on export/preview.
             if (row["EntityType"] == ConnectionProviderType)
             {
@@ -240,6 +254,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             EntityHeader user, string databaseName, string now)
         {
             var copy = DateDrivenReplication.Copy(source["Payload"].AsBsonDocument,DateDrivenReplication.Header(organization),DateDrivenReplication.Header(user));
+            RemoveRetiredAgentContextCredentials(copy);
             if (copy["EntityType"] == ConnectionProviderType)
             {
                 copy["SecretId"] = current?.GetValue("SecretId", BsonNull.Value) ?? BsonNull.Value;
