@@ -152,12 +152,6 @@ namespace LagoVista.IoT.Web.Common.Controllers
             return template.Substring(0,template.Length-4)+Uri.EscapeDataString(id);
         }
 
-        // These native manager delete paths were reviewed: both authorize ownership, call
-        // ConfirmNoDepenenciesAsync, and use the domain repository. Other types remain
-        // review/link-only until their deletion semantics are established (VTM cascades sessions).
-        public static bool ReviewedDeleteType(string entityType) =>
-            entityType=="VirtualTeamDepartment" || entityType=="AgentPersonaDefinition";
-
         public static ReplicationReconciliationPreview Compare(string scope, string version, DateTimeOffset timestamp,
             ReplicationIdentity[] source, ReplicationIdentity[] destination, string[] ids)
         {
