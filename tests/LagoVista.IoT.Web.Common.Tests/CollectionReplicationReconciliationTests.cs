@@ -84,7 +84,8 @@ namespace LagoVista.IoT.Web.Common.Tests
             Assert.AreEqual("/api/department/a%2Fb",ReplicationReconciliation.NativeUrl("/api/department/{id}","a/b",true));
             Assert.IsNull(ReplicationReconciliation.NativeUrl("https://other/api/department/{id}","a",true));
             Assert.IsNull(ReplicationReconciliation.NativeUrl("/api/department/{id}?delete=true","a",true));
-            Assert.IsFalse(ReplicationReconciliation.ReviewedDeleteType("VirtualTeamMember"));
+            Assert.IsNull(ReplicationReconciliation.NativeUrl(null,"a",true));
+            Assert.AreEqual("/api/vteam/member/a",ReplicationReconciliation.NativeUrl("/api/vteam/member/{id}","a",true));
         }
     }
 }
