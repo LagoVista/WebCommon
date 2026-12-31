@@ -194,8 +194,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 foreach (var row in result)
                 {
                     row.ReviewUrl=ReplicationReconciliation.NativeUrl(metadata?.EditUIUrl,row.Id,false);
-                    if (ReplicationReconciliation.ReviewedDeleteType(type))
-                        row.DeleteUrl=ReplicationReconciliation.NativeUrl(metadata?.DeleteUrl,row.Id,true);
+                    row.DeleteUrl=ReplicationReconciliation.NativeUrl(metadata?.DeleteUrl,row.Id,true);
                 }
             }
             return result;
