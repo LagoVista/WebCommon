@@ -85,7 +85,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
             => FailAsync(context.ExecutionId,errorMessage,cancellationToken);
     }
 
-    [LagoVistaJob("replication.sync","Collection Sync","Incremental signed pull every 15 minutes on the LIVE coordinator.","Replication")]
+    [LagoVistaJob("dev2live.replication-sync","DEV to LIVE Collection Sync","Incremental signed pull every 15 minutes on the LIVE coordinator.","Replication")]
     public sealed class CollectionSyncJob : ReplicationJobBase
     {
         public CollectionSyncJob(CollectionReplicationController coordinator, ISystemUsers users,
@@ -96,7 +96,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 .OrderBy(m=>m.SyncOrder).ThenBy(m=>m.CollectionName,StringComparer.Ordinal);
     }
 
-    [LagoVistaJob("replication.reconcile","Collection Reconcile","Daily read-only identity reconciliation on the LIVE coordinator.","Replication")]
+    [LagoVistaJob("dev2live.replication-reconcile","DEV to LIVE Collection Reconciliation","Daily read-only identity reconciliation on the LIVE coordinator.","Replication")]
     public sealed class CollectionReconcileJob : ReplicationJobBase
     {
         public CollectionReconcileJob(CollectionReplicationController coordinator, ISystemUsers users,
