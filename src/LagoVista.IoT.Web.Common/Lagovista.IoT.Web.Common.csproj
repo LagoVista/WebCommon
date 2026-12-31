@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="KubernetesClient" />
+    <PackageReference Include="LagoVista.JobManager" />
     <PackageReference Include="LagoVista.UserAdmin" />
     <PackageReference Include="LagoVista.Core.Configuration" />
     <PackageReference Include="LagoVista.CloudStorage" />

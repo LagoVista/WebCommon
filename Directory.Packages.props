@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="Certes" Version="3.0.4" />
+    <PackageVersion Include="LagoVista.JobManager" Version="7.1.4" />
     <PackageVersion Include="KubernetesClient" Version="19.0.2" />
     <PackageVersion Include="LagoVista.AspNetCore.Identity" Version="7.1.139" />
     <PackageVersion Include="LagoVista.CloudStorage" Version="7.1.72" />

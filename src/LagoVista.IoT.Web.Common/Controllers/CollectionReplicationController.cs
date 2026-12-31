@@ -56,6 +56,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
         public string DisplayName { get; set; }
         public bool Enabled { get; set; }
         public string[] RecordIds { get; set; } = Array.Empty<string>();
+        public bool AutoSyncEnabled { get; set; } = true;
+        public int SyncOrder { get; set; }
         public string[] ExcludedFields { get; set; } = Array.Empty<string>();
         public DateTime? LastSyncDate { get; set; }
         public DateTime? LastSyncAttemptDate { get; set; }
@@ -75,6 +77,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
     {
         public string CollectionName { get; set; }
         // Null preserves the existing name for older clients; an empty string clears it.
+        public bool? AutoSyncEnabled { get; set; }
+        public int? SyncOrder { get; set; }
         public string DisplayName { get; set; }
         public bool Enabled { get; set; }
         public string[] RecordIds { get; set; }
@@ -513,6 +517,8 @@ namespace LagoVista.IoT.Web.Common.Controllers
             if (input.DisplayName != null)
                 item.DisplayName = input.DisplayName.Trim();
             item.Enabled = input.Enabled;
+            item.AutoSyncEnabled = input.AutoSyncEnabled ?? item.AutoSyncEnabled;
+            item.SyncOrder = input.SyncOrder ?? item.SyncOrder;
             item.RecordIds = input.RecordIds;
             item.ExcludedFields = Array.Empty<string>();
             if (current == null) await _store.InsertAsync(item, ct);
@@ -802,11 +808,11 @@ namespace LagoVista.IoT.Web.Common.Controllers
                 // Failed resources are omitted from the write set and returned as normal sync failures.
                 var applied = mediaPlan!=null
                     ? await mediaPlan.ApplyAsync(_mediaFiles,(item,bytes,token)=>FetchMediaAsync(root,item,bytes,token,collection),
-                        provider,Organization(Target),UserEntityHeader,source,local,ct)
+                        provider,Organization(Target),(_scheduledUser ?? UserEntityHeader),source,local,ct)
                     : provider == null
                         ? await DateDrivenReplication.ApplyAsync(collection,db.GetCollection<BsonDocument>(collection),filter,source,
-                            DateDrivenReplication.Header(Organization(Target)),DateDrivenReplication.Header(UserEntityHeader),ct)
-                        : await provider.ApplyAsync(collection, Organization(Target), UserEntityHeader, source, local, preview.Comparison, ct);
+                            DateDrivenReplication.Header(Organization(Target)),DateDrivenReplication.Header((_scheduledUser ?? UserEntityHeader)),ct)
+                        : await provider.ApplyAsync(collection, Organization(Target), (_scheduledUser ?? UserEntityHeader), source, local, preview.Comparison, ct);
                 if (EntityBaseReplicationProvider.IsTracked(collection))
                     foreach (var missing in batch.MissingTrackedIds ?? Array.Empty<string>())
                         applied.Failed[missing]="Tracked source record is missing.";
@@ -826,7 +832,7 @@ namespace LagoVista.IoT.Web.Common.Controllers
                     if (!manifest.LastSyncDate.HasValue) manifest.LastFullReconciliationDate = batch.SourceTimestamp.Value.UtcDateTime;
                     manifest.LastSyncDate = batch.SourceTimestamp.Value.UtcDateTime;
                 }
-                await JournalAsync(manifest,preview,"Sync",started,ct);
+                await JournalAsync(manifest,preview,_scheduledUser == null ? "Sync" : "Auto-Sync",started,ct);
                 await _store.UpdateAsync(manifest,ct);
                 preview.ManifestVersion = manifest.ETag;
                 return InvokeResult<ReplicationPreview>.Create(preview);

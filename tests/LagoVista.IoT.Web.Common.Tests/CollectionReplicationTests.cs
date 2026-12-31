@@ -17,6 +17,19 @@ namespace LagoVista.IoT.Web.Common.Tests
     [TestClass]
     public class CollectionReplicationTests
     {
+        [TestMethod]
+        public void ScheduleHonorsDefaultsOrderAndManualOnlyManifests()
+        {
+            var rows = new[] {
+                new CollectionReplicationManifest { Enabled=true, CollectionName="child", SyncOrder=20 },
+                new CollectionReplicationManifest { Enabled=true, CollectionName="parent", SyncOrder=10 },
+                new CollectionReplicationManifest { Enabled=true, CollectionName="manual", AutoSyncEnabled=false },
+                new CollectionReplicationManifest { CollectionName="disabled" }
+            };
+            CollectionAssert.AreEqual(new[]{rows[1],rows[0]},new List<CollectionReplicationManifest>(CollectionSyncJob.SelectManifests(rows,false)));
+            CollectionAssert.AreEqual(new[]{rows[2],rows[1],rows[0]},new List<CollectionReplicationManifest>(CollectionSyncJob.SelectManifests(rows,true)));
+        }
+
         private sealed class FixtureController : CollectionReplicationController
         {
             private readonly IMongoDatabase db;
